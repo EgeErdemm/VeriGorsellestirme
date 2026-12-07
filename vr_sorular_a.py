@@ -148,7 +148,7 @@ def q1_figures(mq, sv, r):
         x=[0, 100], y=[0, 100], mode="lines", name="Tam eşitlik",
         line=dict(color=NOTR, dash="dot"), hoverinfo="skip",
     ))
-    ucretli_renk = {"Meta Quest": "#7C3AED", "Steam VR": "#16A34A"}
+    ucretli_renk = {"Meta Quest": "#7C3AED", "Steam": "#16A34A"}
     for (platform, grup), deger in r["egriler"].items():
         renk = PLATFORM_RENK[platform] if grup == "Ücretsiz" else ucretli_renk.get(platform, PLATFORM_RENK[platform])
         lorenz.add_scatter(
