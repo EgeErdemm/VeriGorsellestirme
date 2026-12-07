@@ -118,6 +118,33 @@ def _tr_inde(sayi_metni):
     }[son]
 
 
+def _dil_turleri_hesapla(turler, destek):
+    """Her dil için, o dile çevrilen oyunlarda genele göre en çok öne çıkan ana türü bulur."""
+    genel_adet = turler.value_counts()
+    oyun_sayisi = len(turler)
+    dil_turleri = {}
+    for dil, grup in destek.groupby("dil"):
+        dil_toplam = len(grup)
+        # İngilizce neredeyse tüm oyunlarda var; oranı ~1,0 olduğu için karşılaştırma anlamsız.
+        # Adı doğrulanmamış (haritada karşılığı olmayan) kodlar da dışlanır.
+        if (
+            dil_toplam < _MIN_DIL
+            or dil == "İngilizce"
+            or dil not in DIL_ULKELER
+            or (oyun_sayisi > 0 and dil_toplam / oyun_sayisi >= 0.95)
+        ):
+            continue
+        adet = turler.reindex(grup["appid"]).value_counts()
+        adaylar = adet[adet.ge(_MIN_TUR)]
+        oranlar = (adaylar / dil_toplam) / (genel_adet.reindex(adaylar.index) / oyun_sayisi)
+        sirali = sorted(oranlar[oranlar.gt(1)].index,
+                        key=lambda tur: (-oranlar[tur], -adaylar[tur], tur))
+        if sirali:
+            tur = sirali[0]
+            dil_turleri[dil] = (tur, float(oranlar[tur]), int(adaylar[tur]), dil_toplam)
+    return dil_turleri
+
+
 def harita_compute(sv, diller):
     """Yıllara göre dil desteğini ve her dilde en çok öne çıkan ana türü hesaplar."""
     oyunlar = sv.drop_duplicates("appid").set_index("appid")
@@ -136,32 +163,21 @@ def harita_compute(sv, diller):
             kareler[yil] = (toplam, adet.to_dict())
 
     turler = oyunlar["ana_tur"].map(tr_tur, na_action="ignore")
-    genel_adet = turler.value_counts()
-    dil_turleri = {}
-    for dil, grup in destek.groupby("dil"):
-        dil_toplam = len(grup)
-        # İngilizce neredeyse tüm oyunlarda var; oranı ~1,0 olduğu için karşılaştırma anlamsız.
-        # Adı doğrulanmamış (haritada karşılığı olmayan) kodlar da dışlanır.
-        if (
-            dil_toplam < _MIN_DIL
-            or dil == "İngilizce"
-            or dil not in DIL_ULKELER
-            or (len(oyunlar) > 0 and dil_toplam / len(oyunlar) >= 0.95)
-        ):
-            continue
-        adet = turler.reindex(grup["appid"]).value_counts()
-        adaylar = adet[adet.ge(_MIN_TUR)]
-        oranlar = (adaylar / dil_toplam) / (genel_adet.reindex(adaylar.index) / len(oyunlar))
-        sirali = sorted(oranlar[oranlar.gt(1)].index,
-                        key=lambda tur: (-oranlar[tur], -adaylar[tur], tur))
-        if sirali:
-            tur = sirali[0]
-            dil_turleri[dil] = (tur, float(oranlar[tur]), int(adaylar[tur]), dil_toplam)
+    tur_kareler = {}
+    for yil in kareler:
+        secili = yillar.index[yillar.le(yil)]
+        tur_kareler[yil] = _dil_turleri_hesapla(
+            turler.reindex(secili), destek.loc[destek["appid"].isin(secili)]
+        )
+    # Haritanın varsayılan karesi son tam yıl; metin de aynı kareyi anlatır.
+    dil_turleri = (tur_kareler[max(tur_kareler)] if tur_kareler
+                   else _dil_turleri_hesapla(turler, destek))
 
     haritadaki_ornekler = DIL_ULKELER.keys() & dil_turleri.keys()
     ornek = max(sorted(haritadaki_ornekler), key=lambda dil: dil_turleri[dil][1],
                 default=None)
-    return {"kareler": kareler, "dil_turleri": dil_turleri, "ornek_dil": ornek}
+    return {"kareler": kareler, "dil_turleri": dil_turleri, "tur_kareler": tur_kareler,
+            "ornek_dil": ornek}
 
 
 def _turkiye(kare):
@@ -208,7 +224,7 @@ def harita_text(r):
         bas_tur = max(sorted(sayac), key=lambda t: sayac[t])
         bas_sayi = fmt_sayi(sayac[bas_tur], 0)
         tur_bulgusu = (
-            f"Steam’de belirgin biçimde öne çıkan bir türü olan <b>{fmt_sayi(len(dil_turleri), 0)}</b> dilin "
+            f"<b>{max(r['tur_kareler'], default='')}</b> sonunda Steam’de belirgin biçimde öne çıkan bir türü olan <b>{fmt_sayi(len(dil_turleri), 0)}</b> dilin "
             f"<b>{bas_sayi}</b>{_tr_inde(bas_sayi)}, o dile çevrilen oyunlar arasında genele göre en fazla "
             f"görülen tür <b>{bas_tur}</b>."
         )
@@ -231,6 +247,7 @@ def harita_text(r):
          "Ülke ne kadar koyuysa o ülkenin dilini destekleyen oyunların payı o kadar yüksek.",
          dikkat),
         (f"{tur_bulgusu} <b>Yani:</b> {tur_anlami}",
+         "▶ Oynat düğmesiyle yılları izleyin: her yıl, o yılın sonuna kadar çıkan Steam oyunları sayılır. "
          "Ülkenin rengi, o dile çevrilen oyunlarda ortalamadan fazla görülen türdür; üzerine gelince kaç kat "
          "olduğu görünür. Gri: yeterli oyun yok ya da İngilizce (oyunların neredeyse hepsi İngilizce).",
          dikkat),
@@ -293,41 +310,86 @@ def _animasyonlu_harita(kareler):
     return fig
 
 
-def _tur_haritasi(r):
-    fig = go.Figure()
-    dil_turleri = r["dil_turleri"]
-    ulke_turleri = {}
+def _tur_renkleri(tur_kareler):
+    tum_turler = sorted({tur for kare in tur_kareler.values() for tur, *_ in kare.values()})
+    renkler = dict.fromkeys([PLATFORM_RENK["Steam"], VURGU, "#7C3AED", "#0891B2", "#DB2777",
+                             "#CA8A04", "#475569", *qualitative.Safe, *qualitative.Pastel])
+    return dict(zip(tum_turler, renkler))
+
+
+def _tur_izleri(dil_turleri, tur_renk, yil):
+    """Her tür için bir iz; o yıl karşılığı olmayan türlerin izi boş kalır (kareler arası sabit iz)."""
+    ulke_turleri = {tur: [] for tur in tur_renk}
     for iso, ulke, dil in _ULKELER:
         if dil not in dil_turleri:
             continue
         tur, oran, adet, toplam = dil_turleri[dil]
-        ulke_turleri.setdefault(tur, []).append(
+        ulke_turleri[tur].append(
             (iso, [ulke, dil, fmt_sayi(oran, 1), fmt_sayi(adet, 0), fmt_sayi(toplam, 0)])
         )
-
-    renkler = dict.fromkeys([PLATFORM_RENK["Steam"], VURGU, "#7C3AED", "#0891B2", "#DB2777", "#CA8A04", "#475569", *qualitative.Safe])
-    for tur, renk in zip(sorted(ulke_turleri), renkler):
-        konumlar, bilgiler = zip(*ulke_turleri[tur])
-        fig.add_choropleth(
-            name=tur, locationmode="ISO-3", locations=konumlar, z=[0] * len(konumlar),
+    izler = []
+    for tur, renk in tur_renk.items():
+        konumlar, bilgiler = zip(*ulke_turleri[tur]) if ulke_turleri[tur] else ((), ())
+        izler.append(go.Choropleth(
+            name=tur, locationmode="ISO-3", locations=list(konumlar), z=[0] * len(konumlar),
             zmin=0, zmax=1, colorscale=[[0, renk], [1, renk]], showscale=False, showlegend=True,
-            marker_line_color="#94A3B8", marker_line_width=0.35, customdata=bilgiler,
+            marker_line_color="#94A3B8", marker_line_width=0.35, customdata=list(bilgiler),
             hovertemplate=("<b>%{customdata[0]}</b><br>Dil: %{customdata[1]}<br>"
                            f"Öne çıkan tür: {tur}<br>"
                            "Genel paya göre: %{customdata[2]} kat<br>"
-                           "Bu türde oyun: %{customdata[3]} / %{customdata[4]}<extra></extra>"),
+                           f"{yil} sonuna kadar bu türde oyun: "
+                           "%{customdata[3]} / %{customdata[4]}<extra></extra>"),
+        ))
+    return izler
+
+
+def _tur_basligi(dil_turleri, yil):
+    if not dil_turleri:
+        return f"{yil} sonunda Steam’de yeterli oyunla öne çıkan bir tür yok"
+    sayac = {}
+    for tur, *_ in dil_turleri.values():
+        sayac[tur] = sayac.get(tur, 0) + 1
+    bas_tur = max(sorted(sayac), key=lambda t: sayac[t])
+    sayi = fmt_sayi(sayac[bas_tur], 0)
+    return (f"{yil} sonunda çevrilen oyunlarda en sık öne çıkan tür {bas_tur} "
+            f"({fmt_sayi(len(dil_turleri), 0)} dilin {sayi}{_tr_inde(sayi)})")
+
+
+def _tur_haritasi(r):
+    alt_baslik = "Seçilen yılın sonuna kadar çıkan Steam oyunlarında her dil için genele göre en çok öne çıkan tür"
+    tur_kareler = r.get("tur_kareler") or {}
+    if not tur_kareler:
+        return baslik(go.Figure(), "Steam’de yeterli oyunla öne çıkan bir tür bulunamadı", alt_baslik)
+    yillar = sorted(tur_kareler)
+    son = yillar[-1]
+    tur_renk = _tur_renkleri(tur_kareler)
+    fig = baslik(go.Figure(_tur_izleri(tur_kareler[son], tur_renk, son)),
+                 _tur_basligi(tur_kareler[son], son), alt_baslik)
+    izler = list(range(len(tur_renk)))
+    fig.frames = [
+        go.Frame(
+            name=str(yil), traces=izler, data=_tur_izleri(tur_kareler[yil], tur_renk, yil),
+            layout=dict(title=baslik(go.Figure(), _tur_basligi(tur_kareler[yil], yil), alt_baslik).layout.title),
         )
-    fig.update_layout(legend=dict(title_text="Öne çıkan tür", orientation="h", y=0, yanchor="top"))
-    if dil_turleri:
-        sayac = {}
-        for tur, *_ in dil_turleri.values():
-            sayac[tur] = sayac.get(tur, 0) + 1
-        bas_tur = max(sorted(sayac), key=lambda t: sayac[t])
-        sonuc = (f"Steam’de çevrilen oyunlarda en sık öne çıkan tür {bas_tur} "
-                 f"({fmt_sayi(len(dil_turleri), 0)} dilin {fmt_sayi(sayac[bas_tur], 0)}’inde)")
-    else:
-        sonuc = "Steam’de yeterli oyunla öne çıkan bir tür bulunamadı"
-    return baslik(fig, sonuc, "Steam’de her dil için genel payına göre en çok öne çıkan tür")
+        for yil in yillar
+    ]
+    anlik = dict(mode="immediate", frame=dict(duration=0, redraw=True), transition=dict(duration=0))
+    oynat = dict(mode="immediate", fromcurrent=False, frame=dict(duration=900, redraw=True),
+                 transition=dict(duration=0))
+    fig.update_layout(
+        legend=dict(title_text="Öne çıkan tür", orientation="h", y=-0.16, yanchor="top"),
+        updatemenus=[dict(type="buttons", direction="right", x=0, xanchor="left",
+                          y=0, yanchor="top", showactive=False, buttons=[
+                              dict(label="▶ Oynat", method="animate", args=[None, oynat]),
+                              dict(label="⏸ Durdur", method="animate", args=[[None], anlik]),
+                          ])],
+        sliders=[dict(active=len(yillar) - 1, x=0.24, len=0.76, y=0, yanchor="top",
+                      currentvalue=dict(prefix="Yıl: "), steps=[
+                          dict(label=str(yil), method="animate", args=[[str(yil)], anlik])
+                          for yil in yillar
+                      ])],
+    )
+    return fig
 
 
 def harita_figures(sv, diller, r):
@@ -341,4 +403,5 @@ def harita_figures(sv, diller, r):
             bgcolor="white",
         )
         fig.update_layout(height=560, margin=dict(l=15, r=15, t=90, b=80))
+    fig2.update_layout(height=640, margin=dict(l=15, r=15, t=90, b=160))
     return [fig1, fig2]

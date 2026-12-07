@@ -33,10 +33,12 @@ QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
 STEAM_NOTU = "Steam verisi tüm mağaza değil, en görünür dilimden rastgele seçilen 2.000 VR dışı oyundur."
 KALITE_ADI = {QUEST: "Yıldız puanı (1–5)", STEAM: "Olumlu yorum oranı (%)"}
-YAYINCI_GRUPLARI = ("1", "2–4", "5+")
-YAYINCI_ETIKET = {"1": "1 oyun", "2–4": "2–4 oyun", "5+": "5+ oyun"}
-YAYINCI_RENK = {"1": NOTR, "2–4": "#475569", "5+": VURGU}
-YAYINCI_SEMBOL = {"1": "circle", "2–4": "square", "5+": "diamond"}
+YAYINCI_GRUPLARI = ("1", "2–3", "4–9", "10+")
+YAYINCI_SINIRLARI = [0, 1, 3, 9, np.inf]
+YAYINCI_ETIKET = {"1": "1 oyunlu", "2–3": "2–3 oyunlu", "4–9": "4–9 oyunlu", "10+": "10+ oyunlu"}
+YAYINCI_RENK = {"1": NOTR, "2–3": "#64748B", "4–9": "#0E7490", "10+": VURGU}
+YAYINCI_SEMBOL = {"1": "circle", "2–3": "square", "4–9": "triangle-up", "10+": "diamond"}
+BUYUK = "10+"
 KALITE_BANTLARI = ("Düşük kalite", "Orta kalite", "Yüksek kalite")
 
 Q8_MIN_POP = 30
@@ -237,7 +239,7 @@ def _log_eksen(alt, ust, eksen_adi=None):
 # ---------------------------------------------------------------------------
 
 def _q6_etiket_sec(df_buyuk, x_min, x_max, y_min_log, y_max_log, max_etiket=9):
-    """5+ oyunlu yayıncılar arasından üst üste binmeyen en belirgin isimleri seçer."""
+    """4+ oyunlu yayıncılar arasından üst üste binmeyen en belirgin isimleri seçer."""
     if df_buyuk.empty:
         return set()
     x_span = max(x_max - x_min, 1e-6)
@@ -331,17 +333,17 @@ def _q6_animasyon_hesapla(mq, sv, esikler):
             )
             ozet["x_kal"] = ozet["med_kal"].map(lambda v: _kalite_degeri(platform, v))
             ozet["grup"] = pd.cut(
-                ozet["n_oyun"], [0, 1, 4, np.inf], labels=list(YAYINCI_GRUPLARI)
+                ozet["n_oyun"], YAYINCI_SINIRLARI, labels=list(YAYINCI_GRUPLARI)
             ).astype(str)
             if len(ozet):
                 max_oyun = max(max_oyun, int(ozet["n_oyun"].max()))
 
             etiketliler = _q6_etiket_sec(
-                ozet.loc[ozet["grup"].eq("5+")], x_min, x_max, y_min_log, y_max_log, max_etiket=9
+                ozet.loc[ozet["grup"].isin(["4–9", BUYUK])], x_min, x_max, y_min_log, y_max_log, max_etiket=9
             )
 
             gruplar = {}
-            for grup, sinir in (("1", 120), ("2–4", 180), ("5+", 9999)):
+            for grup, sinir in (("1", 120), ("2–3", 180), ("4–9", 9999), (BUYUK, 9999)):
                 df_g = _q6_orneklem_sec(ozet.loc[ozet["grup"].eq(grup)], sinir)
                 kayitlar = []
                 for _, row in df_g.iterrows():
@@ -358,13 +360,13 @@ def _q6_animasyon_hesapla(mq, sv, esikler):
                     ))
                 gruplar[grup] = kayitlar
 
-            # O yıla kadar oyun bazlı kalite bandı × yayıncı grubu medyanları (1 oyun vs 5+ oyun)
+            # O yıla kadar oyun bazlı kalite bandı × yayıncı grubu medyanları (1 oyunlu vs 10+ oyunlu)
             sub_band = sub.assign(
                 _grup=sub["yayinci"].map(ozet.set_index("yayinci")["grup"]),
                 _band=pd.cut(sub["kalite"], bins=[-np.inf, q33, q67, np.inf], labels=list(KALITE_BANTLARI)),
             )
             medyan = {}
-            for grup in ("1", "5+"):
+            for grup in ("1", BUYUK):
                 xs, ys, metinler = [], [], []
                 for band, bx in zip(KALITE_BANTLARI, band_merkez):
                     alt_v = sub_band.loc[sub_band["_band"].eq(band) & sub_band["_grup"].eq(grup)]
@@ -450,13 +452,13 @@ def q6_compute(mq, sv):
                 ))
         satirlar[platform] = kayitlar
         oran_yuksek[platform] = float(
-            med_harita[("Yüksek kalite", "5+")] / med_harita[("Yüksek kalite", "1")]
+            med_harita[("Yüksek kalite", BUYUK)] / med_harita[("Yüksek kalite", "1")]
         )
         oran_orta[platform] = float(
-            med_harita[("Orta kalite", "5+")] / med_harita[("Orta kalite", "1")]
+            med_harita[("Orta kalite", BUYUK)] / med_harita[("Orta kalite", "1")]
         )
         oran_dusuk[platform] = float(
-            med_harita[("Düşük kalite", "5+")] / med_harita[("Düşük kalite", "1")]
+            med_harita[("Düşük kalite", BUYUK)] / med_harita[("Düşük kalite", "1")]
         )
 
     anim = _q6_animasyon_hesapla(mq, sv, esikler)
@@ -475,7 +477,7 @@ def q6_compute(mq, sv):
 
 def _q6_yuksek_sonuc(r, platform):
     gruplar = {s["grup"]: s for s in r["satirlar"][platform] if s["band"] == "Yüksek kalite"}
-    tek, buyuk = gruplar["1"], gruplar["5+"]
+    tek, buyuk = gruplar["1"], gruplar[BUYUK]
     if buyuk["ci_alt"] > tek["ci_ust"]:
         return f"büyük yayıncıların tipik oyunu <b>{fmt_sayi(r['oran_yuksek'][platform], 1)} kat</b> daha çok ilgi görüyor"
     if tek["ci_alt"] > buyuk["ci_ust"]:
@@ -486,13 +488,13 @@ def _q6_yuksek_sonuc(r, platform):
 def q6_text(r):
     bulgular = [f"{_yer(p)} {_q6_yuksek_sonuc(r, p)}" for p in PLATFORMLAR]
     mesaj = (
-        f"Yüksek puanlı oyunlarda {YAYINCI_ETIKET['5+']} yayımlayanlarla tek oyunlu yayıncıları karşılaştırınca "
+        f"Yüksek puanlı oyunlarda 10 ve üzeri oyun yayımlayanlarla tek oyunlu yayıncıları karşılaştırınca "
         f"{' ve '.join(bulgular)}. "
         "<b>Yani:</b> Benzer oyunların gördüğü ilgiyi kıyaslarken yayıncıların oyun sayısına ve grafikteki aralıkların örtüşüp örtüşmediğine bakın."
     )
     okuma = (
         "İlk grafikte Oynat düğmesi ve yıl kaydırıcısıyla yayıncıların yıllara göre büyümesini ve öne çıkan yayıncı isimlerini izleyebilirsiniz; "
-        "balon boyutu o yıla kadar çıkan oyun sayısını, çizgiler ise 1 oyunlu ve 5+ oyunlu grup medyanlarını gösterir. "
+        "balon boyutu o yıla kadar çıkan oyun sayısını, çizgiler ise 1 oyunlu ve 10+ oyunlu grup medyanlarını gösterir. Yayıncılar 1, 2–3, 4–9 ve 10+ oyunlu olarak dört gruba ayrıldı. "
         "İkinci grafikte noktalar tipik oyunun aylık ilgisini, çizgiler %95 güven aralığını gösterir."
     )
     dikkat = (
@@ -511,7 +513,7 @@ def _q6_animasyon_kare(r, yil):
             kayitlar = kare["gruplar"][grup]
             if grup == "1":
                 boyutlar = [6.5] * len(kayitlar)
-            elif grup == "2–4":
+            elif grup == "2–3":
                 boyutlar = [8.0 + k["n_oyun"] * 2.2 for k in kayitlar]
             else:
                 boyutlar = [13.0 + np.sqrt(k["n_oyun"]) * 5.2 for k in kayitlar]
@@ -535,11 +537,11 @@ def _q6_animasyon_kare(r, yil):
                 marker=dict(size=boyutlar),
                 customdata=custom,
             )
-            if grup == "5+":
+            if grup in ("4–9", BUYUK):
                 iz_kwargs["text"] = [k["etiket"] for k in kayitlar]
             izler.append(go.Scatter(**iz_kwargs))
 
-        for grup in ("1", "5+"):
+        for grup in ("1", BUYUK):
             m = kare["medyan"][grup]
             izler.append(go.Scatter(
                 x=m["x"],
@@ -601,38 +603,35 @@ def _q6_animasyon(r, kisa_baslik):
         "<extra></extra>"
     )
 
+    iz_sayisi = len(YAYINCI_GRUPLARI) + 2
+    gorunum = {
+        "1": dict(opacity=0.32, line=dict(width=0), ad="1 oyunlu", mode="markers"),
+        "2–3": dict(opacity=0.55, line=dict(width=0.9, color="white"), ad="2–3 oyunlu", mode="markers"),
+        "4–9": dict(opacity=0.75, line=dict(width=1.2, color="white"), ad="4–9 oyunlu", mode="markers+text"),
+        BUYUK: dict(opacity=0.88, line=dict(width=1.4, color="white"), ad="10+ oyunlu (büyük yayıncı)",
+                    mode="markers+text"),
+    }
     for p_idx, platform in enumerate(PLATFORMLAR):
-        taban = p_idx * 5
+        taban = p_idx * iz_sayisi
         gorunur = platform == QUEST
-        # 0: 1 oyun, 1: 2–4 oyun, 2: 5+ oyun (isimli)
-        izler[taban + 0].update(
-            name="1 oyun", mode="markers", visible=gorunur, legendgroup="1",
-            marker=dict(color=YAYINCI_RENK["1"], opacity=0.32, symbol="circle", line=dict(width=0)),
-            hovertemplate=hover_yayinci,
-        )
-        izler[taban + 1].update(
-            name="2–4 oyun", mode="markers", visible=gorunur, legendgroup="2–4",
-            marker=dict(color=YAYINCI_RENK["2–4"], opacity=0.58, symbol="circle",
-                        line=dict(width=0.9, color="white")),
-            hovertemplate=hover_yayinci,
-        )
-        izler[taban + 2].update(
-            name="5+ oyun (büyük yayıncı)", mode="markers+text", visible=gorunur, legendgroup="5+",
-            textposition="top center",
-            textfont=dict(size=10.5, color="#065F46"),
-            marker=dict(color=YAYINCI_RENK["5+"], opacity=0.84, symbol="circle",
-                        line=dict(width=1.4, color="white")),
-            hovertemplate=hover_yayinci,
-        )
-        # 3: 1 oyun bant medyan eğrisi, 4: 5+ oyun bant medyan eğrisi
-        izler[taban + 3].update(
-            name="1 oyun grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med1",
+        for g_idx, grup in enumerate(YAYINCI_GRUPLARI):
+            g = gorunum[grup]
+            izler[taban + g_idx].update(
+                name=g["ad"], mode=g["mode"], visible=gorunur, legendgroup=grup,
+                textposition="top center",
+                textfont=dict(size=10.5, color="#065F46" if grup == BUYUK else "#155E75"),
+                marker=dict(color=YAYINCI_RENK[grup], opacity=g["opacity"], symbol="circle", line=g["line"]),
+                hovertemplate=hover_yayinci,
+            )
+        # Son iki iz: 1 oyunlu ve 10+ oyunlu grupların kalite bandı medyan eğrileri
+        izler[taban + len(YAYINCI_GRUPLARI)].update(
+            name="1 oyunlu grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med1",
             line=dict(color="#64748B", width=2.4, dash="dash"),
             marker=dict(size=9, color="#64748B", symbol="circle", line=dict(width=1.4, color="white")),
             hovertemplate=hover_medyan,
         )
-        izler[taban + 4].update(
-            name="5+ oyun grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med5",
+        izler[taban + len(YAYINCI_GRUPLARI) + 1].update(
+            name="10+ oyunlu grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med10",
             line=dict(color="#047857", width=3.0),
             marker=dict(size=11, color="#047857", symbol="diamond", line=dict(width=1.5, color="white")),
             hovertemplate=hover_medyan,
@@ -656,7 +655,7 @@ def _q6_animasyon(r, kisa_baslik):
             label=p,
             method="update",
             args=[
-                dict(visible=[i // 5 == idx for i in range(len(izler))]),
+                dict(visible=[i // iz_sayisi == idx for i in range(len(izler))]),
                 duzenler[p],
             ],
         )
@@ -712,7 +711,7 @@ def _q6_statik_ozet(r, kisa_baslik):
     fig = make_subplots(
         rows=1, cols=2, subplot_titles=_panel_basliklari(), horizontal_spacing=0.10,
     )
-    kayma = {"1": -0.22, "2–4": 0.0, "5+": 0.22}
+    kayma = {"1": -0.27, "2–3": -0.09, "4–9": 0.09, BUYUK: 0.27}
 
     tum_degerler = [
         v
@@ -755,7 +754,7 @@ def _q6_statik_ozet(r, kisa_baslik):
                     legendgroup=grup,
                     showlegend=(col_i == 1),
                     marker=dict(
-                        size=11 if grup == "5+" else 9,
+                        size=11 if grup == BUYUK else 9,
                         color=YAYINCI_RENK[grup],
                         symbol=YAYINCI_SEMBOL[grup],
                         line=dict(width=1.4, color="white"),
@@ -797,11 +796,11 @@ def _q6_statik_ozet(r, kisa_baslik):
         eksen_adi = ETIKET["aylik_populerlik"] if col_i == 1 else None
         fig.update_yaxes(**_log_eksen(y_alt, y_ust, eksen_adi), row=1, col=col_i)
 
-        yuksek_5 = tablo.loc[tablo["band"].eq("Yüksek kalite") & tablo["grup"].eq("5+")].iloc[0]
+        yuksek_5 = tablo.loc[tablo["band"].eq("Yüksek kalite") & tablo["grup"].eq(BUYUK)].iloc[0]
         if np.isfinite(yuksek_5["medyan"]):
             _ok(
                 fig,
-                x=2 + kayma["5+"],
+                x=2 + kayma[BUYUK],
                 y=np.log10(yuksek_5["medyan"]),
                 metin=_q6_yuksek_sonuc(r, platform),
                 xref=f"x{'' if col_i == 1 else col_i}",

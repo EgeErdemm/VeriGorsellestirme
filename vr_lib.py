@@ -16,7 +16,7 @@ Ortak sütunlar COMMON_COLUMNS ile listelenir. Ham sütunlar korunur.
 - turler: kaynak sırasıyla tür listesi (eksikse []). ana_tur: ilk tür. Steam'de
   tür olmayan etiketler (STEAM_TUR_DISI: Indie, Free To Play, Early Access) çıkarılır.
 - yayinci_portfoy: aynı platformdaki yayıncının oyun sayısı. yayinci_grup:
-  "1", "2–4" veya "5+". Yayıncı bilinmiyorsa iki sütun da eksik kalır.
+  "1", "2–3", "4–9" veya "10+". Yayıncı bilinmiyorsa iki sütun da eksik kalır.
 - kohort_ust25: kendi platformunda ve yılında aylık popülerliği 75. yüzdelik
   eşiğini kesin olarak aşan oyun. Eşikteki bağlar seçilmez.
 - Steam'e özgü vr_tipi: "VR Only" veya "VR Supported". Quest'e özgü mr ve
@@ -114,7 +114,7 @@ def _ortak(veri, referans, ek_satin_alma):
     veri["ana_tur"] = veri["turler"].str[0].astype("string")
     veri["yayinci_portfoy"] = veri.groupby("yayinci")["yayinci"].transform("size").astype("Int64")
     veri["yayinci_grup"] = pd.cut(
-        veri["yayinci_portfoy"], [0, 1, 4, np.inf], labels=["1", "2–4", "5+"],
+        veri["yayinci_portfoy"], [0, 1, 3, 9, np.inf], labels=["1", "2–3", "4–9", "10+"],
     )
     aylik = veri["aylik_populerlik"].astype("Float64")
     esik = aylik.groupby(veri["cikis_yili"]).transform("quantile", q=0.75)
@@ -196,7 +196,7 @@ def clean_report(mq, sv):
         "listesindeki tür olmayan etiketler (bağımsız yapım, ücretsiz oynanır, erken erişim) çıkarıldı; "
         "Meta Quest’te bu etiketlerin karşılığı yok.",
         f"{steam}{ek} ilk yayıncı kullanıldı. Yayıncı portföyleri her platformun kendi verisinde ayrı "
-        "sayıldı ve bir, 2–4 veya 5 ve üzeri oyun olarak gruplandı. "
+        "sayıldı ve 1, 2–3, 4–9 veya 10 ve üzeri oyun olarak gruplandı. "
         f"{steam}’de bu sayı 2.000 oyunluk örneklemdeki oyun sayısıdır, yayıncının tüm kataloğu değildir.",
     ]
     sutunlar = (*COMMON_COLUMNS, "vr_tipi", "mr", "horizon_plus")
