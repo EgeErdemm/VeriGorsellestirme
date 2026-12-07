@@ -4,6 +4,7 @@
 - oneri_compute(mq, sv) -> hesaplanan öneriler, değerlendirme ölçüleri ve ağ verisi
 - oneri_figures(mq, sv, r) -> [secmeli_fig, ag_fig, degerlendirme_fig]
 - oneri_text(r) -> [(mesaj, okuma, dikkat), (mesaj, okuma, dikkat), (mesaj, okuma, dikkat)]
+- oneri_arama_html(r) -> yazarak oyun seçilen, iki mağazada da çalışan öneri arama kutusu (HTML)
 
 Meta Quest ve Steam verileri ayrı ayrı modellenir; satır düzeyinde birleştirilmez.
 Kalite, popülerlik ve yayıncı bilgileri benzerlik vektörüne alınmaz.
@@ -11,6 +12,7 @@ Kalite, popülerlik ve yayıncı bilgileri benzerlik vektörüne alınmaz.
 
 from collections import Counter
 from html import escape
+import json
 import re
 import time
 import unicodedata
@@ -770,6 +772,12 @@ def _platform_hesapla(platform, veri):
         tum_benzerlik=sims,
         aday_basliklar=adlar,
         aday_kokler=kokler,
+        aday_turler_tr=turler_tr,
+        aday_ana_tur_tr=ana_turler_tr,
+        aday_fiyat_metin=[
+            _fiyat_metni(float(v) if pd.notna(v) else None) for v in df["fiyat"]
+        ],
+        aday_populerlik=[int(v) for v in df["populerlik"]],
     )
 
 
@@ -1377,3 +1385,236 @@ def oneri_text(r):
     )
 
     return [(mesaj1, okuma1, dikkat1), (mesaj2, okuma2, dikkat2), (mesaj3, okuma3, dikkat3)]
+
+
+def _arama_verisi(r):
+    """Arama kutusu için her mağazanın aday oyunlarını ve ilk ONERI_K önerisini sıkıştırır."""
+    veri = {}
+    for platform in PLATFORMLAR:
+        pr = r["platformlar"][platform]
+        tur_sozluk = sorted(
+            {t for lst in pr["aday_turler_tr"] for t in lst} | set(pr["aday_ana_tur_tr"]),
+            key=lambda t: t.casefold(),
+        )
+        t_idx = {t: i for i, t in enumerate(tur_sozluk)}
+        oyunlar = []
+        for i, ad in enumerate(pr["aday_basliklar"]):
+            oyunlar.append([
+                ad,
+                pr["aday_populerlik"][i],
+                pr["aday_fiyat_metin"][i],
+                t_idx[pr["aday_ana_tur_tr"][i]],
+                [t_idx[t] for t in pr["aday_turler_tr"][i]],
+                [int(j) for j in pr["tum_oneriler"][i]],
+                [round(float(v), 3) for v in pr["tum_benzerlik"][i]],
+            ])
+        ilk = pr["secmeli"][0]["indeks"] if pr["secmeli"] else 0
+        veri[platform] = dict(
+            renk=PLATFORM_RENK[platform],
+            turler=tur_sozluk,
+            oyunlar=oyunlar,
+            ilk=int(ilk),
+        )
+    return veri
+
+
+def oneri_arama_html(r):
+    """Oyun adını yazarak Meta Quest ya da Steam'de seçilen oyuna ilk ONERI_K öneriyi gösteren kutu.
+
+    Plotly'ye bağlı değildir; Colab, Jupyter ve dışa aktarılan HTML'de kendi başına çalışır.
+    Öneriler oneri_compute'un hesapladığı modelin aynısıdır (aday havuzu: en az ONERI_MIN_POP
+    puan/yorumlu oyunlar).
+    """
+    from uuid import uuid4
+
+    kok_id = f"vr-oneri-arama-{uuid4().hex[:8]}"
+    veri_json = json.dumps(_arama_verisi(r), ensure_ascii=False, separators=(",", ":"))
+    veri_json = veri_json.replace("</", "<\\/")
+    havuz = " · ".join(
+        f"{p}: {fmt_sayi(r['platformlar'][p]['n_aday'], 0)} oyun" for p in PLATFORMLAR
+    )
+    q_renk, s_renk = PLATFORM_RENK[QUEST], PLATFORM_RENK[STEAM]
+    return f"""
+<div id="{kok_id}" class="vr-oneri-arama" style="margin:10px 0 16px;padding:14px 16px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;font:14px/1.45 Inter,'Segoe UI',sans-serif;color:#0f172a;">
+  <style>
+    #{kok_id} .vo-btn {{padding:6px 12px;border:1px solid #cbd5e1;border-radius:999px;background:#fff;color:#334155;font:600 13px/1.2 inherit;cursor:pointer;}}
+    #{kok_id} .vo-btn[aria-pressed="true"] {{color:#fff;border-color:transparent;}}
+    #{kok_id} .vo-oneri {{padding:6px 10px;cursor:pointer;display:flex;gap:8px;align-items:center;justify-content:space-between;}}
+    #{kok_id} .vo-oneri:hover, #{kok_id} .vo-oneri.vo-aktif {{background:#eff6ff;}}
+    #{kok_id} .vo-rozet {{font:600 11px/1 inherit;padding:3px 7px;border-radius:999px;color:#fff;white-space:nowrap;}}
+    #{kok_id} .vo-satir {{display:grid;grid-template-columns:26px minmax(140px,1.1fr) 2fr;gap:10px;align-items:center;padding:7px 0;border-top:1px solid #e2e8f0;}}
+    #{kok_id} .vo-satir:first-child {{border-top:none;}}
+    #{kok_id} .vo-ad {{font-weight:600;cursor:pointer;}}
+    #{kok_id} .vo-ad:hover {{text-decoration:underline;}}
+    #{kok_id} .vo-iz {{background:#e2e8f0;border-radius:4px;height:16px;position:relative;}}
+    #{kok_id} .vo-cubuk {{height:100%;border-radius:4px;}}
+    #{kok_id} .vo-deger {{position:absolute;right:6px;top:0;font:600 11.5px/16px inherit;color:#0f172a;}}
+    #{kok_id} .vo-not {{font-size:12px;color:#475569;margin-top:3px;}}
+  </style>
+  <div style="font-weight:700;font-size:15px;margin-bottom:2px;">Sevdiğiniz oyunu yazın, benzerlerini görün</div>
+  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;">Aynı model, aynı ağırlıklar (tür, fiyat, iş modeli, vitrin, oyun yaşı). Aranabilen oyunlar: en az {ONERI_MIN_POP} puan/yorumlu aday havuzu ({escape(havuz)}).</div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+    <div role="group" aria-label="Mağaza" style="display:flex;gap:6px;">
+      <button type="button" class="vo-btn" data-p="" aria-pressed="true">İkisi de</button>
+      <button type="button" class="vo-btn" data-p="{QUEST}" aria-pressed="false">{QUEST}</button>
+      <button type="button" class="vo-btn" data-p="{STEAM}" aria-pressed="false">{STEAM}</button>
+    </div>
+    <div style="position:relative;flex:1 1 260px;min-width:200px;">
+      <input type="text" class="vo-girdi" autocomplete="off" spellcheck="false" aria-label="Oyun adı"
+             placeholder="Oyun adı yazın (ör. Beat Saber, Gorilla Tag, Spiritfarer)..."
+             style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font:14px/1.3 inherit;background:#fff;color:#0f172a;outline:none;">
+      <div class="vo-liste" role="listbox" style="display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 8px 20px rgba(15,23,42,0.12);z-index:999;max-height:280px;overflow-y:auto;"></div>
+    </div>
+  </div>
+  <div class="vo-durum" style="margin-top:8px;font-size:12.5px;color:#475569;min-height:17px;"></div>
+  <div class="vo-secilen" style="margin-top:6px;padding:9px 11px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;"></div>
+  <div class="vo-sonuc" style="margin-top:8px;"></div>
+</div>
+<script>
+(function() {{
+  const kok = document.getElementById({json.dumps(kok_id)});
+  if (!kok) return;
+  const VERI = {veri_json};
+  const RENK = {{{json.dumps(QUEST)}: {json.dumps(q_renk)}, {json.dumps(STEAM)}: {json.dumps(s_renk)}}};
+  const girdi = kok.querySelector(".vo-girdi");
+  const liste = kok.querySelector(".vo-liste");
+  const durum = kok.querySelector(".vo-durum");
+  const secilenKutu = kok.querySelector(".vo-secilen");
+  const sonuc = kok.querySelector(".vo-sonuc");
+  const butonlar = Array.from(kok.querySelectorAll(".vo-btn"));
+  let filtre = "";
+  let adaylar = [];
+  let aktif = -1;
+
+  function kacis(m) {{
+    return String(m == null ? "" : m).replace(/[&<>"']/g, (c) => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}})[c]);
+  }}
+  function norm(m) {{
+    return String(m || "").toLocaleLowerCase("tr").normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "")
+      .replace(/ı/g, "i").replace(/[^\\p{{L}}\\p{{N}}]+/gu, " ").trim();
+  }}
+  function sayi(v) {{ return Number(v).toLocaleString("tr-TR"); }}
+  function ondalik(v) {{ return Number(v).toLocaleString("tr-TR", {{minimumFractionDigits: 3, maximumFractionDigits: 3}}); }}
+
+  const DIZIN = [];
+  for (const p of Object.keys(VERI)) {{
+    VERI[p].oyunlar.forEach((o, i) => DIZIN.push({{p, i, ad: o[0], n: norm(o[0]), pop: o[1]}}));
+  }}
+
+  function butonlariBoya() {{
+    butonlar.forEach((b) => {{
+      const secili = b.dataset.p === filtre;
+      b.setAttribute("aria-pressed", secili ? "true" : "false");
+      b.style.background = secili ? (RENK[b.dataset.p] || "#0f172a") : "#fff";
+    }});
+  }}
+
+  function ara(sorgu) {{
+    const q = norm(sorgu);
+    if (!q) return [];
+    const parcalar = q.split(" ");
+    const out = [];
+    for (const k of DIZIN) {{
+      if (filtre && k.p !== filtre) continue;
+      if (!parcalar.every((w) => k.n.includes(w))) continue;
+      const oncelik = k.n === q ? 0 : k.n.startsWith(q) ? 1 : k.n.includes(q) ? 2 : 3;
+      out.push({{k, oncelik}});
+    }}
+    out.sort((a, b) => a.oncelik - b.oncelik || b.k.pop - a.k.pop || a.k.ad.localeCompare(b.k.ad, "tr"));
+    return out.slice(0, 12).map((e) => e.k);
+  }}
+
+  function listeyiGoster() {{
+    if (!adaylar.length) {{ liste.style.display = "none"; return; }}
+    liste.innerHTML = adaylar.map((k, idx) =>
+      `<div class="vo-oneri${{idx === aktif ? " vo-aktif" : ""}}" role="option" data-idx="${{idx}}">` +
+      `<span>${{kacis(k.ad)}} <span style="color:#64748b;font-size:12px;">· ${{sayi(k.pop)}} puan/yorum</span></span>` +
+      `<span class="vo-rozet" style="background:${{RENK[k.p]}}">${{kacis(k.p)}}</span></div>`
+    ).join("");
+    liste.style.display = "block";
+  }}
+
+  function goster(p, i) {{
+    const V = VERI[p];
+    const o = V.oyunlar[i];
+    const turler = o[4].map((t) => V.turler[t]);
+    const renk = V.renk;
+    secilenKutu.innerHTML =
+      `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">` +
+      `<span class="vo-rozet" style="background:${{renk}}">${{kacis(p)}}</span>` +
+      `<b style="font-size:15px;">${{kacis(o[0])}}</b></div>` +
+      `<div class="vo-not">${{kacis(o[2])}} · Ana tür: ${{kacis(V.turler[o[3]])}} · ` +
+      `Türler: ${{kacis(turler.length ? turler.join(", ") : "Belirtilmemiş")}} · ${{sayi(o[1])}} puan/yorum</div>`;
+    const satirlar = o[5].map((j, s) => {{
+      const r = V.oyunlar[j];
+      const sim = o[6][s];
+      const ortak = r[4].filter((t) => o[4].includes(t)).map((t) => V.turler[t]);
+      const ortakMetin = ortak.length ? "Ortak türler: " + ortak.join(", ") : "Ortak tür yok (fiyat/vitrin yakın)";
+      const genislik = Math.max(0, Math.min(1, sim)) * 100;
+      const opak = s === 0 ? 1 : 0.6;
+      return `<div class="vo-satir">` +
+        `<div style="font-weight:700;color:#64748b;text-align:right;">${{s + 1}}</div>` +
+        `<div><div class="vo-ad" data-p="${{kacis(p)}}" data-i="${{j}}" title="Bu oyunun önerilerini göster">${{kacis(r[0])}}</div>` +
+        `<div class="vo-not">${{kacis(r[2])}} · ${{kacis(V.turler[r[3]])}} · ${{sayi(r[1])}} puan/yorum</div></div>` +
+        `<div><div class="vo-iz"><div class="vo-cubuk" style="width:${{genislik}}%;background:${{renk}};opacity:${{opak}}"></div>` +
+        `<span class="vo-deger">${{ondalik(sim)}}</span></div>` +
+        `<div class="vo-not">${{kacis(ortakMetin)}}</div></div></div>`;
+    }}).join("");
+    sonuc.innerHTML =
+      `<div style="font-size:12.5px;color:#475569;margin-bottom:2px;">${{kacis(o[0])}} sevene ${{p === "Meta Quest" ? "Meta Quest’te" : "Steam’de"}} en yakın ${{o[5].length}} oyun ` +
+      `(benzerlik: 0 = farklı, 1 = ölçülen özelliklerde aynı; aynı oyunun başka sürümleri hariç). Bir öneriye tıklayınca onun önerileri açılır.</div>` + satirlar;
+  }}
+
+  function sec(k) {{
+    girdi.value = k.ad;
+    adaylar = []; aktif = -1; listeyiGoster();
+    durum.textContent = "";
+    goster(k.p, k.i);
+  }}
+
+  function guncelle() {{
+    adaylar = ara(girdi.value);
+    aktif = adaylar.length ? 0 : -1;
+    listeyiGoster();
+    if (!girdi.value.trim()) {{ durum.textContent = ""; return; }}
+    if (!adaylar.length) {{
+      const digerde = filtre ? DIZIN.some((k) => k.p !== filtre && norm(girdi.value) && k.n.includes(norm(girdi.value))) : false;
+      durum.innerHTML = digerde
+        ? `<span style="color:#b45309;">${{kacis(filtre)}} havuzunda bulunamadı; diğer mağazada var, “İkisi de”yi seçin.</span>`
+        : `<span style="color:#b45309;">Bulunamadı. Yalnız en az {ONERI_MIN_POP} puan/yorumlu oyunlar aranabilir; adın bir kısmını yazmayı deneyin.</span>`;
+    }} else {{
+      durum.textContent = adaylar.length >= 12 ? "İlk 12 eşleşme gösteriliyor; daha fazla harf yazın." : `${{adaylar.length}} eşleşme`;
+    }}
+  }}
+
+  girdi.addEventListener("input", guncelle);
+  girdi.addEventListener("focus", () => {{ if (girdi.value.trim()) guncelle(); }});
+  girdi.addEventListener("keydown", (e) => {{
+    if (e.key === "ArrowDown" && adaylar.length) {{ aktif = (aktif + 1) % adaylar.length; listeyiGoster(); e.preventDefault(); }}
+    else if (e.key === "ArrowUp" && adaylar.length) {{ aktif = (aktif - 1 + adaylar.length) % adaylar.length; listeyiGoster(); e.preventDefault(); }}
+    else if (e.key === "Enter") {{ if (aktif >= 0 && adaylar[aktif]) sec(adaylar[aktif]); e.preventDefault(); }}
+    else if (e.key === "Escape") {{ adaylar = []; listeyiGoster(); }}
+  }});
+  liste.addEventListener("mousedown", (e) => {{
+    const el = e.target.closest(".vo-oneri");
+    if (el) {{ e.preventDefault(); sec(adaylar[Number(el.dataset.idx)]); }}
+  }});
+  girdi.addEventListener("blur", () => setTimeout(() => {{ liste.style.display = "none"; }}, 120));
+  sonuc.addEventListener("click", (e) => {{
+    const el = e.target.closest(".vo-ad");
+    if (!el) return;
+    const p = el.dataset.p, i = Number(el.dataset.i);
+    sec({{p, i, ad: VERI[p].oyunlar[i][0]}});
+  }});
+  butonlar.forEach((b) => b.addEventListener("click", () => {{
+    filtre = b.dataset.p;
+    butonlariBoya();
+    if (girdi.value.trim()) {{ guncelle(); girdi.focus(); }}
+  }}));
+
+  butonlariBoya();
+  const ilkP = {json.dumps(QUEST)};
+  goster(ilkP, VERI[ilkP].ilk);
+}})();
+</script>
+"""

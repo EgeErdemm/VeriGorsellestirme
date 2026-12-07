@@ -647,27 +647,49 @@ def q2_oyun_arama_html(hedef_id=None):
 """.strip()
 
 
-def q3_compute(mq, sv):
-    """Ücretsiz/ücretli tüm oyunlar ve ilk %10 için medyan ve %95 bootstrap aralığı."""
-    sonuc = {}
-    for platform, veri in _veriler(mq, sv):
-        alt_kumeler = {}
-        for on_ek, ucretsiz in (("ucretsiz", True), ("ucretli", False)):
-            parca = veri.loc[veri["ucretsiz"].eq(ucretsiz).fillna(False)]
-            alt_kumeler[f"{on_ek}_tumu"] = parca
-            pop = parca["aylik_populerlik"]
-            esik = pop.quantile(0.90)
-            alt_kumeler[f"{on_ek}_ilk10"] = parca.loc[pop.ge(esik).fillna(False)]
+Q3_ILK_YIL = 2019  # Meta Quest kataloğunun başladığı yıl; animasyon buradan başlar
 
-        sonuc[platform] = {}
-        for metrik in ("aylik_populerlik", "kalite"):
-            gruplar = {}
-            for grup in Q3_GRUPLAR:
-                seri = alt_kumeler[grup][metrik].dropna().to_numpy(dtype=float)
-                if len(seri):
-                    alt, ust = bootstrap_ci(seri, np.median)
-                    gruplar[grup] = dict(n=len(seri), medyan=float(np.median(seri)), alt=alt, ust=ust)
-            sonuc[platform][metrik] = gruplar
+
+def _q3_gruplar(veri):
+    """Ücretsiz/ücretli tüm oyunlar ve ilk %10 için iki metrikte medyan ve %95 bootstrap aralığı."""
+    alt_kumeler = {}
+    for on_ek, ucretsiz in (("ucretsiz", True), ("ucretli", False)):
+        parca = veri.loc[veri["ucretsiz"].eq(ucretsiz).fillna(False)]
+        alt_kumeler[f"{on_ek}_tumu"] = parca
+        pop = parca["aylik_populerlik"]
+        esik = pop.quantile(0.90)
+        alt_kumeler[f"{on_ek}_ilk10"] = parca.loc[pop.ge(esik).fillna(False)]
+
+    sonuc = {}
+    for metrik in ("aylik_populerlik", "kalite"):
+        gruplar = {}
+        for grup in Q3_GRUPLAR:
+            seri = alt_kumeler[grup][metrik].dropna().to_numpy(dtype=float)
+            if len(seri):
+                alt, ust = bootstrap_ci(seri, np.median)
+                gruplar[grup] = dict(n=len(seri), medyan=float(np.median(seri)), alt=alt, ust=ust)
+        sonuc[metrik] = gruplar
+    return sonuc
+
+
+def q3_compute(mq, sv):
+    """Ücretsiz/ücretli tüm oyunlar ve ilk %10 için medyan ve %95 bootstrap aralığı.
+
+    Ek olarak `anim` altında her yıl için o yıla kadar çıkan oyunlarla (kümülatif) aynı hesap yer alır;
+    son kare tüm verinin sonucudur.
+    """
+    sonuc = {platform: _q3_gruplar(veri) for platform, veri in _veriler(mq, sv)}
+    son_yil = max(int(v["cikis_yili"].max()) for _, v in _veriler(mq, sv))
+    yillar = list(range(Q3_ILK_YIL, son_yil + 1))
+    kareler = {}
+    for yil in yillar:
+        kareler[yil] = {}
+        for platform, veri in _veriler(mq, sv):
+            if yil == son_yil and veri["cikis_yili"].notna().all():
+                kareler[yil][platform] = sonuc[platform]
+            else:
+                kareler[yil][platform] = _q3_gruplar(veri.loc[veri["cikis_yili"].le(yil).fillna(False)])
+    sonuc["anim"] = dict(yillar=yillar, kareler=kareler)
     return sonuc
 
 
@@ -717,94 +739,132 @@ def q3_text(r):
         f"{mesaj} Genel düzeyde Meta Quest’te ücretliler (<b>{mq_pt}</b>; ücretsiz <b>{mq_ut}</b>), "
         f"Steam’de ücretsizler (<b>{sv_ut}</b>; ücretli <b>{sv_pt}</b>) önde. <b>Yani:</b> {yani}",
         "Nokta gruptaki tipik oyunu, yatay çizgi bu değerin olası aralığını gösterir. "
+        "Oynat düğmesi ve yıl kaydırıcısıyla o yıla kadar çıkan oyunlarda grupların nasıl değiştiğini izleyebilirsiniz; son yıl tüm veridir. "
         "İlk %10, kendi fiyat grubunda aylık ilgisi en yüksek %10’luk dilimdeki oyunlardır.",
         f"Steam sonuçları örneklemden gelir ve ilk %10’daki ücretsiz grupta {sv_u10_n} oyun bulunduğu için belirsizlik aralığı daha geniştir.",
     )
 
 
+def _q3_izler(gruplar, platform, metrik, gorunur=None):
+    """Bir platform ve metrik için iki iz döndürür: yeterli oyunlu gruplar ve az oyunlu (gri) gruplar.
+
+    İz sayısı ve nokta konumları her yıl karesinde sabittir; eksik grup x=None ile boş kalır.
+    """
+    aylik = metrik == "aylik_populerlik"
+    liderler = set(_q3_liderler(gruplar))
+    olcek = 100 if not aylik and platform == STEAM else 1
+    metin = _sayi if aylik else (lambda deger: _kalite_metni(platform, deger))
+    izler = []
+    for az_oyun in (False, True):
+        renk = "#CBD5E1" if az_oyun else PLATFORM_RENK[platform]
+        x, etiket, arti, eksi, custom = [], [], [], [], []
+        for m in Q3_GRUPLAR:
+            g = gruplar.get(m)
+            if g is None or (g["n"] < Q3_EN_AZ_OYUN) != az_oyun:
+                x.append(None); etiket.append(""); arti.append(0); eksi.append(0)
+                custom.append(["", "", "", "", ""])
+                continue
+            deger = _q3_deger(platform, metrik, g["medyan"], 1)
+            x.append(g["medyan"] * olcek)
+            etiket.append(f"<b>{deger}</b>" if m in liderler else deger)
+            arti.append(max(0, g["ust"] - g["medyan"]) * olcek)
+            eksi.append(max(0, g["medyan"] - g["alt"]) * olcek)
+            custom.append([Q3_GRUP_ADI[m], metin(g["medyan"]), metin(g["alt"]), metin(g["ust"]),
+                           _sayi(g["n"], 0) + (" · az oyun" if az_oyun else "")])
+        izler.append(go.Scatter(
+            x=x, y=list(range(len(Q3_GRUPLAR))),
+            mode="markers+text", showlegend=False,
+            text=etiket, textposition="top center",
+            textfont=dict(size=11, color="#0F172A"),
+            marker=dict(
+                color=renk,
+                size=[13 if m.endswith("_ilk10") else 11 for m in Q3_GRUPLAR],
+                symbol=["diamond" if m.endswith("_ilk10") else "circle" for m in Q3_GRUPLAR],
+            ),
+            error_x=dict(type="data", symmetric=False, color=renk, array=arti, arrayminus=eksi),
+            customdata=custom,
+            hovertemplate=f"<b>{platform} · %{{customdata[0]}}</b><br>Tipik oyun: %{{customdata[1]}}"
+                          "<br>%95 güven aralığı: %{customdata[2]} – %{customdata[3]}"
+                          "<br>Oyun sayısı: %{customdata[4]}<extra></extra>",
+        ))
+        if gorunur is not None:  # kareler görünürlüğü değiştirmesin; menü seçimi korunur
+            izler[-1].visible = gorunur
+    return izler
+
+
+def _q3_kare(kare):
+    """Bir yıl karesindeki tüm izler (metrik × platform × [yeterli, az oyun]) — sabit sırada."""
+    izler = []
+    for metrik in ("aylik_populerlik", "kalite"):
+        for platform in PLATFORMLAR:
+            izler.extend(_q3_izler(kare[platform][metrik], platform, metrik))
+    return izler
+
+
 def q3_figures(mq, sv, r):
     fig = make_subplots(rows=1, cols=2, subplot_titles=PLATFORMLAR, horizontal_spacing=0.29)
-    panel_adlari = tuple(fig.layout.annotations)
+    panel_adlari = [a.to_plotly_json() for a in fig.layout.annotations]
+    anim = r.get("anim") or dict(yillar=[], kareler={})
+    yillar = anim["yillar"]
+    tum_kareler = [anim["kareler"][y] for y in yillar] or [r]
     secimler = []
-    alt_baslik = "Ücretsiz ve ücretli oyunlarda genel (tipik) düzey ile ilk %10 karşılaştırması"
+    alt_baslik = (
+        "Ücretsiz ve ücretli oyunlarda genel (tipik) düzey ile ilk %10 karşılaştırması · "
+        "kaydırıcı: o yıla kadar çıkan oyunlar · gri: 10’dan az oyun"
+    )
     for metrik, menu_adi in (("aylik_populerlik", "Aylık popülerlik"), ("kalite", "Kalite")):
         baslangic = len(fig.data)
-        annotation = go.Figure(layout=dict(annotations=panel_adlari))
         eksenler = {}
         aylik = metrik == "aylik_populerlik"
         for kolon, platform in enumerate(PLATFORMLAR, 1):
-            gruplar = r[platform][metrik]
-            liderler = set(_q3_liderler(gruplar))
-            olcek = 100 if not aylik and platform == STEAM else 1
-            metin = _sayi if aylik else lambda deger: _kalite_metni(platform, deger)
-            for az_oyun in (False, True):
-                secili = [m for m in Q3_GRUPLAR if m in gruplar and (gruplar[m]["n"] < Q3_EN_AZ_OYUN) == az_oyun]
-                if not secili:
-                    continue
-                istatistikler = [gruplar[m] for m in secili]
-                renk = "#CBD5E1" if az_oyun else PLATFORM_RENK[platform]
-                etiketler = [
-                    f"<b>{_q3_deger(platform, metrik, g['medyan'], 1)}</b>"
-                    if m in liderler else _q3_deger(platform, metrik, g["medyan"], 1)
-                    for m, g in zip(secili, istatistikler)
-                ]
-                fig.add_scatter(
-                    x=[g["medyan"] * olcek for g in istatistikler],
-                    y=[Q3_GRUPLAR.index(m) for m in secili],
-                    mode="markers+text", visible=aylik, showlegend=False,
-                    text=etiketler,
-                    textposition="top center",
-                    textfont=dict(size=11, color="#0F172A"),
-                    marker=dict(
-                        color=renk,
-                        size=[13 if m.endswith("_ilk10") else 11 for m in secili],
-                        symbol=["diamond" if m.endswith("_ilk10") else "circle" for m in secili],
-                    ),
-                    error_x=dict(
-                        type="data", symmetric=False, color=renk,
-                        array=[max(0, g["ust"] - g["medyan"]) * olcek for g in istatistikler],
-                        arrayminus=[max(0, g["medyan"] - g["alt"]) * olcek for g in istatistikler],
-                    ),
-                    customdata=[
-                        [Q3_GRUP_ADI[m], metin(g["medyan"]), metin(g["alt"]), metin(g["ust"]),
-                         _sayi(g["n"], 0) + (" · az oyun" if az_oyun else "")]
-                        for m, g in zip(secili, istatistikler)
-                    ],
-                    hovertemplate=f"<b>{platform} · %{{customdata[0]}}</b><br>Tipik oyun: %{{customdata[1]}}"
-                                  "<br>%95 güven aralığı: %{customdata[2]} – %{customdata[3]}"
-                                  "<br>Oyun sayısı: %{customdata[4]}<extra></extra>",
-                    row=1, col=kolon,
-                )
+            for iz in _q3_izler(r[platform][metrik], platform, metrik, gorunur=aylik):
+                fig.add_trace(iz, row=1, col=kolon)
             ek = "" if kolon == 1 else str(kolon)
-            ust = max((g["ust"] for g in gruplar.values()), default=1)
+            # Eksen tüm yıllarda sabit: son yılın güven aralığı ve her yılın medyan noktası sığar.
+            # Erken yıllarda az oyunlu grupların çok geniş aralıkları eksenin dışına taşabilir.
+            ust = max(
+                max((g["ust"] for g in r[platform][metrik].values()), default=1),
+                1.1 * max((g["medyan"] for k in tum_kareler for g in k[platform][metrik].values()), default=1),
+            )
             aralik = [-ust * 0.04, max(ust * 1.18, 0.1)] if aylik else (
                 [3.5, 5.1] if platform == QUEST else [60, 102]
             )
             eksenler[f"xaxis{ek}.range"] = aralik
             eksenler[f"xaxis{ek}.title.text"] = ETIKET["aylik_populerlik"] if aylik else KALITE_ADI[platform]
-            eksenler[f"yaxis{ek}.ticktext"] = [
-                Q3_EKSEN_ADI[m]
-                + ("<br>(az oyun)" if m in gruplar and gruplar[m]["n"] < Q3_EN_AZ_OYUN else "")
-                for m in Q3_GRUPLAR
-            ]
         title = _fig_baslik(go.Figure(), _q3_mesaj(r, metrik), alt_baslik).layout.title
-        layout = dict(eksenler, title=title.to_plotly_json(),
-                      annotations=[a.to_plotly_json() for a in annotation.layout.annotations])
+        layout = dict(eksenler, title=title.to_plotly_json(), annotations=panel_adlari)
         secimler.append((menu_adi, baslangic, len(fig.data), layout))
     ilk = secimler[0][3]
     for kolon, ek in enumerate(("", "2"), 1):
         fig.update_xaxes(range=ilk[f"xaxis{ek}.range"], title_text=ilk[f"xaxis{ek}.title.text"], row=1, col=kolon)
         fig.update_yaxes(
             range=[len(Q3_GRUPLAR) - 0.4, -0.6], tickmode="array",
-            tickvals=list(range(len(Q3_GRUPLAR))), ticktext=ilk[f"yaxis{ek}.ticktext"],
+            tickvals=list(range(len(Q3_GRUPLAR))), ticktext=[Q3_EKSEN_ADI[m] for m in Q3_GRUPLAR],
             tickfont=dict(size=11), automargin=True, row=1, col=kolon,
         )
         fig.add_hline(y=1.5, line_dash="dot", line_color="#CBD5E1", line_width=1, row=1, col=kolon)
-    fig.update_layout(title=ilk["title"], annotations=ilk["annotations"], margin=dict(t=125), height=560)
-    _menu(fig, [
-        dict(label=ad, method="update", args=[dict(visible=[a <= j < b for j in range(len(fig.data))]), layout])
-        for ad, a, b, layout in secimler
-    ])
+    fig.update_layout(title=ilk["title"], annotations=ilk["annotations"], margin=dict(t=125), height=600)
+
+    metrik_menusu = dict(
+        buttons=[
+            dict(label=ad, method="update",
+                 args=[dict(visible=[a <= j < b for j in range(len(fig.data))]), layout])
+            for ad, a, b, layout in secimler
+        ],
+        x=1, xanchor="right", y=1.02, yanchor="bottom",
+    )
+    frames = [
+        go.Frame(name=str(yil), data=_q3_kare(anim["kareler"][yil]), traces=list(range(len(fig.data))))
+        for yil in yillar
+    ]
+    if frames:
+        _animasyon(fig, frames, platform_menusu=metrik_menusu)
+        fig.update_layout(sliders=[dict(
+            fig.layout.sliders[0].to_plotly_json(),
+            currentvalue=dict(prefix="O yıla kadar çıkan oyunlar: "),
+        )])
+    else:
+        fig.update_layout(updatemenus=[metrik_menusu])
     return [fig]
 
 

@@ -360,13 +360,13 @@ def _q6_animasyon_hesapla(mq, sv, esikler):
                     ))
                 gruplar[grup] = kayitlar
 
-            # O yıla kadar oyun bazlı kalite bandı × yayıncı grubu medyanları (1 oyunlu vs 10+ oyunlu)
+            # O yıla kadar oyun bazlı kalite bandı × yayıncı grubu medyanları (tüm yayıncı grupları)
             sub_band = sub.assign(
                 _grup=sub["yayinci"].map(ozet.set_index("yayinci")["grup"]),
                 _band=pd.cut(sub["kalite"], bins=[-np.inf, q33, q67, np.inf], labels=list(KALITE_BANTLARI)),
             )
             medyan = {}
-            for grup in ("1", BUYUK):
+            for grup in YAYINCI_GRUPLARI:
                 xs, ys, metinler = [], [], []
                 for band, bx in zip(KALITE_BANTLARI, band_merkez):
                     alt_v = sub_band.loc[sub_band["_band"].eq(band) & sub_band["_grup"].eq(grup)]
@@ -494,7 +494,7 @@ def q6_text(r):
     )
     okuma = (
         "İlk grafikte Oynat düğmesi ve yıl kaydırıcısıyla yayıncıların yıllara göre büyümesini ve öne çıkan yayıncı isimlerini izleyebilirsiniz; "
-        "balon boyutu o yıla kadar çıkan oyun sayısını, çizgiler ise 1 oyunlu ve 10+ oyunlu grup medyanlarını gösterir. Yayıncılar 1, 2–3, 4–9 ve 10+ oyunlu olarak dört gruba ayrıldı. "
+        "balon boyutu o yıla kadar çıkan oyun sayısını, çizgiler ise dört yayıncı grubunun (1, 2–3, 4–9 ve 10+ oyunlu) kalite grubuna göre medyanlarını gösterir; lejanttan istediğiniz çizgiyi açıp kapatabilirsiniz. "
         "İkinci grafikte noktalar tipik oyunun aylık ilgisini, çizgiler %95 güven aralığını gösterir."
     )
     dikkat = (
@@ -541,7 +541,7 @@ def _q6_animasyon_kare(r, yil):
                 iz_kwargs["text"] = [k["etiket"] for k in kayitlar]
             izler.append(go.Scatter(**iz_kwargs))
 
-        for grup in ("1", BUYUK):
+        for grup in YAYINCI_GRUPLARI:
             m = kare["medyan"][grup]
             izler.append(go.Scatter(
                 x=m["x"],
@@ -603,13 +603,19 @@ def _q6_animasyon(r, kisa_baslik):
         "<extra></extra>"
     )
 
-    iz_sayisi = len(YAYINCI_GRUPLARI) + 2
+    iz_sayisi = len(YAYINCI_GRUPLARI) * 2
     gorunum = {
         "1": dict(opacity=0.32, line=dict(width=0), ad="1 oyunlu", mode="markers"),
         "2–3": dict(opacity=0.55, line=dict(width=0.9, color="white"), ad="2–3 oyunlu", mode="markers"),
         "4–9": dict(opacity=0.75, line=dict(width=1.2, color="white"), ad="4–9 oyunlu", mode="markers+text"),
         BUYUK: dict(opacity=0.88, line=dict(width=1.4, color="white"), ad="10+ oyunlu (büyük yayıncı)",
                     mode="markers+text"),
+    }
+    medyan_gorunum = {
+        "1": dict(ad="1 oyunlu grup medyanı", dash="dash", width=2.2, symbol="circle", size=8, lg="med1"),
+        "2–3": dict(ad="2–3 oyunlu grup medyanı", dash="dot", width=2.4, symbol="square", size=8, lg="med23"),
+        "4–9": dict(ad="4–9 oyunlu grup medyanı", dash="dashdot", width=2.6, symbol="triangle-up", size=9, lg="med49"),
+        BUYUK: dict(ad="10+ oyunlu grup medyanı", dash="solid", width=3.0, symbol="diamond", size=11, lg="med10"),
     }
     for p_idx, platform in enumerate(PLATFORMLAR):
         taban = p_idx * iz_sayisi
@@ -623,19 +629,16 @@ def _q6_animasyon(r, kisa_baslik):
                 marker=dict(color=YAYINCI_RENK[grup], opacity=g["opacity"], symbol="circle", line=g["line"]),
                 hovertemplate=hover_yayinci,
             )
-        # Son iki iz: 1 oyunlu ve 10+ oyunlu grupların kalite bandı medyan eğrileri
-        izler[taban + len(YAYINCI_GRUPLARI)].update(
-            name="1 oyunlu grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med1",
-            line=dict(color="#64748B", width=2.4, dash="dash"),
-            marker=dict(size=9, color="#64748B", symbol="circle", line=dict(width=1.4, color="white")),
-            hovertemplate=hover_medyan,
-        )
-        izler[taban + len(YAYINCI_GRUPLARI) + 1].update(
-            name="10+ oyunlu grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med10",
-            line=dict(color="#047857", width=3.0),
-            marker=dict(size=11, color="#047857", symbol="diamond", line=dict(width=1.5, color="white")),
-            hovertemplate=hover_medyan,
-        )
+        # Son dört iz: tüm yayıncı gruplarının kalite bandı medyan eğrileri
+        for m_idx, grup in enumerate(YAYINCI_GRUPLARI):
+            mg = medyan_gorunum[grup]
+            renk = "#64748B" if grup == "1" else ("#047857" if grup == BUYUK else YAYINCI_RENK[grup])
+            izler[taban + len(YAYINCI_GRUPLARI) + m_idx].update(
+                name=mg["ad"], mode="lines+markers", visible=gorunur, legendgroup=mg["lg"],
+                line=dict(color=renk, width=mg["width"], dash=mg["dash"]),
+                marker=dict(size=mg["size"], color=renk, symbol=mg["symbol"], line=dict(width=1.4, color="white")),
+                hovertemplate=hover_medyan,
+            )
 
     fig = go.Figure(izler)
     hareket = dict(mode="immediate", frame=dict(duration=750, redraw=True), transition=dict(duration=550))
@@ -663,15 +666,22 @@ def _q6_animasyon(r, kisa_baslik):
     ]
 
     fig.update_layout(
-        height=650,
-        margin=dict(l=72, r=32, t=148, b=155),
+        height=670,
+        margin=dict(l=72, r=32, t=175, b=155),
         legend=dict(
+            title=dict(text="Göster / gizle (tıkla): ", font=dict(size=11, color="#475569")),
             orientation="h",
             yanchor="bottom",
-            y=1.08,
+            y=1.06,
             xanchor="left",
             x=0.0,
+            bgcolor="#F8FAFC",
+            bordercolor="#E2E8F0",
+            borderwidth=1,
             font=dict(size=11.5),
+            itemclick="toggle",
+            itemdoubleclick="toggleothers",
+            groupclick="togglegroup",
         ),
         updatemenus=[
             dict(
@@ -684,7 +694,7 @@ def _q6_animasyon(r, kisa_baslik):
             ),
             dict(
                 type="buttons", direction="right", showactive=True, active=0,
-                x=1.0, xanchor="right", y=1.14, yanchor="bottom",
+                x=1.0, xanchor="right", y=1.17, yanchor="bottom",
                 bgcolor="#F8FAFC", bordercolor="#CBD5E1",
                 font=dict(size=12, color="#0F172A"),
                 buttons=platform_butonlari,
@@ -703,6 +713,16 @@ def _q6_animasyon(r, kisa_baslik):
         kisa_baslik,
         f"Yıllara göre yayıncıların kalite ve aylık ilgi haritası ({yillar[0]}–{son_yil} kümülatif; balon boyutu = oyun sayısı)",
     )
+    # Sekiz öğeli lejant iki satıra kayabildiği için başlık en üste sabitlenir, üst boşluk büyütülür
+    fig.update_layout(
+        title=dict(y=1, yref="container", yanchor="top", pad=dict(t=14)),
+        height=730,
+        margin=dict(t=235),
+    )
+    fig.update_layout(updatemenus=[
+        fig.layout.updatemenus[0],
+        dict(fig.layout.updatemenus[1].to_plotly_json(), y=1.24),
+    ])
     return fig
 
 
@@ -814,17 +834,44 @@ def _q6_statik_ozet(r, kisa_baslik):
         kisa_baslik,
         "Kalite grubu ve yayıncı büyüklüğüne göre tipik oyunun aylık ilgisi (%95 güven aralığı ile)",
     )
+    grup_filtre_butonlari = [
+        dict(label="Tüm yayıncı grupları", method="restyle", args=[{"visible": [True, True, True, True] * 2}]),
+        dict(label="10+ oyunluyu gizle", method="restyle", args=[{"visible": [True, True, True, "legendonly"] * 2}]),
+        dict(label="1 oyunluyu gizle", method="restyle", args=[{"visible": ["legendonly", True, True, True] * 2}]),
+        dict(label="Sadece 4–9 ve 10+ oyunlu", method="restyle", args=[{"visible": ["legendonly", "legendonly", True, True] * 2}]),
+    ]
     fig.update_layout(
-        height=540,
-        margin=dict(l=72, r=32, t=136, b=82),
+        height=560,
+        margin=dict(l=72, r=32, t=168, b=82),
         legend=dict(
-            title_text="Yayıncı büyüklüğü",
+            title=dict(text="Göster / gizle (tıkla): ", font=dict(size=11, color="#475569")),
             orientation="h",
             yanchor="bottom",
-            y=1.09,
-            xanchor="center",
-            x=0.5,
+            y=1.07,
+            xanchor="left",
+            x=0.0,
+            bgcolor="#F8FAFC",
+            bordercolor="#E2E8F0",
+            borderwidth=1,
+            font=dict(size=11.5),
+            itemclick="toggle",
+            itemdoubleclick="toggleothers",
+            groupclick="togglegroup",
         ),
+        updatemenus=[dict(
+            type="dropdown",
+            direction="down",
+            showactive=True,
+            active=0,
+            x=1.0,
+            xanchor="right",
+            y=1.15,
+            yanchor="bottom",
+            bgcolor="#F8FAFC",
+            bordercolor="#CBD5E1",
+            font=dict(size=11.5, color="#0F172A"),
+            buttons=grup_filtre_butonlari,
+        )],
     )
     return fig
 

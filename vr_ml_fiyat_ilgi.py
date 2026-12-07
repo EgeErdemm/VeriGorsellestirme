@@ -30,7 +30,9 @@ from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, log_ticks, tr
 PLATFORMLAR = ("Meta Quest", "Steam")
 _TOHUM = 42
 _MIN_TUR_OYUN = 40
-_FIYAT_IZGARASI = np.array([2, 3, 5, 7, 10, 12, 15, 18, 20, 25, 30, 35, 40], dtype=float)
+_FIYAT_IZGARASI = np.array([0.99, 2, 3, 5, 7, 9.99, 12, 15, 18, 20, 25, 30, 35, 40], dtype=float)
+_UCUZ_BANT_FIYATLARI = np.array([0.99, 2.99, 4.99, 7.99, 9.99], dtype=float)
+_UCUZ_BANT_ETIKET = "$0.99–$9.99"
 _TABLO_FIYATLARI = (5, 10, 15, 20, 30)
 _MAKS_GRAFIK_FIYAT = 40.0
 
@@ -209,7 +211,7 @@ def _platform_hesapla(veri, platform):
 
     egriler = {}
     alt_g, ust_g = _fiyat_araligi(tablo["fiyat"].to_numpy())
-    izg_g = _FIYAT_IZGARASI[(_FIYAT_IZGARASI >= max(1.0, alt_g - 1.0)) & (_FIYAT_IZGARASI <= ust_g + 1.0)]
+    izg_g = _FIYAT_IZGARASI[(_FIYAT_IZGARASI >= max(0.99, alt_g - 1.0)) & (_FIYAT_IZGARASI <= ust_g + 1.0)]
     if len(izg_g) < 4:
         izg_g = _FIYAT_IZGARASI.copy()
     d_g, q25_g, q50_g, q75_g = _genel_tahmin(izg_g)
@@ -227,9 +229,9 @@ def _platform_hesapla(veri, platform):
     for tur_adi in ana_turler:
         alt_tablo = tablo.loc[tablo["tur_grubu"].eq(tur_adi)]
         alt_t, ust_t = _fiyat_araligi(alt_tablo["fiyat"].to_numpy())
-        izg_t = _FIYAT_IZGARASI[(_FIYAT_IZGARASI >= max(1.0, alt_t - 1.0)) & (_FIYAT_IZGARASI <= ust_t + 1.0)]
+        izg_t = _FIYAT_IZGARASI[(_FIYAT_IZGARASI >= max(0.99, alt_t - 1.0)) & (_FIYAT_IZGARASI <= ust_t + 1.0)]
         if len(izg_t) < 3:
-            izg_t = np.linspace(max(1.0, alt_t), max(alt_t + 2.0, ust_t), 6)
+            izg_t = np.linspace(max(0.99, alt_t), max(alt_t + 2.0, ust_t), 6)
         d_t, q25_t, q50_t, q75_t = _tur_tahmin(tur_adi, izg_t)
         egriler[tur_adi] = {
             "n": int(len(alt_tablo)),
@@ -242,16 +244,28 @@ def _platform_hesapla(veri, platform):
             "fiyat_ust": ust_t,
         }
 
-    # Sabit fiyat noktaları ($5, $10, $15, $20, $30) için özet tablo değerleri (ekstrapolasyon yok)
+    # Sabit fiyat noktaları ($5, $10, $15, $20, $30) ve Ucuz ($0.99–$9.99) bandı için özet tablo
     tablo_satirlari = []
     fiyat_noktalari = np.array(_TABLO_FIYATLARI, dtype=float)
     for etiket in (_GENEL_ETIKET, *ana_turler):
         bilgi = egriler[etiket]
+        alt_tablo = tablo if etiket == _GENEL_ETIKET else tablo.loc[tablo["tur_grubu"].eq(etiket)]
+        ucuz_sayisi = int(((alt_tablo["fiyat"] >= 0.99) & (alt_tablo["fiyat"] <= 9.99)).sum())
         if etiket == _GENEL_ETIKET:
             _, t25, t50, t75 = _genel_tahmin(fiyat_noktalari)
+            _, u25, u50, u75 = _genel_tahmin(_UCUZ_BANT_FIYATLARI)
         else:
             _, t25, t50, t75 = _tur_tahmin(etiket, fiyat_noktalari)
+            _, u25, u50, u75 = _tur_tahmin(etiket, _UCUZ_BANT_FIYATLARI)
         degerler = {}
+        if ucuz_sayisi >= 3 or bilgi["fiyat_alt"] <= 9.99:
+            degerler[_UCUZ_BANT_ETIKET] = {
+                "q25": float(np.median(u25)),
+                "q50": float(np.median(u50)),
+                "q75": float(np.median(u75)),
+            }
+        else:
+            degerler[_UCUZ_BANT_ETIKET] = None
         for f, v25, v50, v75 in zip(_TABLO_FIYATLARI, t25, t50, t75):
             if bilgi["fiyat_alt"] - 1.5 <= f <= bilgi["fiyat_ust"] + 2.0:
                 degerler[f] = {"q25": float(v25), "q50": float(v50), "q75": float(v75)}
@@ -430,7 +444,7 @@ def _egri_figuru(r):
                     ]),
                     hovertemplate=(
                         f"<b>{platform} · {'Genel (referans — bu türde oyun az)' if referans_mi else secenek}</b><br>"
-                        "Liste fiyatı: $%{x:.0f}<br>"
+                        "Liste fiyatı: $%{x:.2f}<br>"
                         "Beklenen tipik ilgi: <b>%{customdata[1]} / ay</b><br>"
                         "Tipik aralık (%25–%75): %{customdata[0]} – %{customdata[2]} / ay<extra></extra>"
                     ),
@@ -453,7 +467,7 @@ def _egri_figuru(r):
                     customdata=[fmt_sayi(v, 1) for v in dogrusal],
                     hovertemplate=(
                         f"{platform} · Doğrusal esnek model<br>"
-                        "Liste fiyatı: $%{x:.0f}<br>"
+                        "Liste fiyatı: $%{x:.2f}<br>"
                         "Tahmin: %{customdata} / ay<extra></extra>"
                     ),
                 ),
@@ -497,6 +511,14 @@ def _egri_figuru(r):
     fig.update_yaxes(**y_ayar, row=1, col=1)
     fig.update_yaxes(**{**y_ayar, "title_text": ""}, row=1, col=2)
     fig.update_xaxes(title_text="Liste fiyatı (ABD doları)", tickprefix="$", range=[0, 42])
+    for col in (1, 2):
+        fig.add_vrect(
+            x0=0.99, x1=9.99,
+            fillcolor="rgba(16,185,129,0.06)", line_width=0, layer="below",
+            annotation_text="Ucuz ($0.99–$9.99)", annotation_position="top left",
+            annotation_font=dict(size=10.5, color="#047857"),
+            row=1, col=col,
+        )
     fig.update_layout(
         height=570,
         margin=dict(l=72, r=30, t=122, b=72),
@@ -698,7 +720,11 @@ def fiyat_ilgi_text(r):
 
 def fiyat_ilgi_tablo_html(r):
     """Genel ve ana türler için sabit fiyat noktalarında beklenen aylık ilgi tablosu."""
-    basliklar = "".join(f"<th>${f}</th>" for f in _TABLO_FIYATLARI)
+    kolonlar = (_UCUZ_BANT_ETIKET, *_TABLO_FIYATLARI)
+    basliklar = "".join(
+        f"<th>{f}</th>" if isinstance(f, str) else f"<th>${f}</th>"
+        for f in kolonlar
+    )
     bolumler = []
     for platform in PLATFORMLAR:
         renk = PLATFORM_RENK[platform]
@@ -707,7 +733,7 @@ def fiyat_ilgi_tablo_html(r):
         for s in r[platform]["tablo"]:
             kalin = s["tur"] == _GENEL_ETIKET
             hucreler = []
-            for f in _TABLO_FIYATLARI:
+            for f in kolonlar:
                 d = s["degerler"][f]
                 if d is None:
                     hucreler.append('<td style="color:#94A3B8">—</td>')
