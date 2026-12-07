@@ -1,14 +1,16 @@
 """VR notebook'u için Soru 1–5 hesapları, Plotly figürleri ve Türkçe anlatım."""
 
 from html import escape
+import json
 from math import erfc, log10, sqrt
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from vr_lib import FIYAT_KATMANLARI, IS_MODELLERI, bootstrap_ci
+from vr_lib import FIYAT_KATMANLARI, bootstrap_ci
 from vr_style import ETIKET, NOTR, PLATFORM_RENK, VURGU, baslik, log_ticks, tr_tur
 
 QUEST, STEAM = "Meta Quest", "Steam"
@@ -16,11 +18,20 @@ PLATFORMLAR = (QUEST, STEAM)
 STEAM_NOTU = "Meta Quest verisi mağazanın neredeyse tamamını, Steam örneklemi ise aramada öne çıkan oyunların bir bölümünü kapsar."
 KALITE_ADI = {QUEST: "Yıldız puanı (1–5)", STEAM: "Olumlu yorum oranı (%)"}
 ILGI_ADI = {QUEST: "Puan sayısı", STEAM: "Yorum sayısı"}
-MODEL_ADI = {
-    platform: dict(zip(IS_MODELLERI, ("Ücretsiz", f"Ücretsiz + {ek}", "Ücretli", f"Ücretli + {ek}")))
-    for platform, ek in ((QUEST, "uygulama içi satın alma"), (STEAM, "ek paket (DLC)"))
+Q3_GRUPLAR = ("ucretsiz_tumu", "ucretsiz_ilk10", "ucretli_tumu", "ucretli_ilk10")
+Q3_GRUP_ADI = {
+    "ucretsiz_tumu": "Tipik ücretsiz oyunlar",
+    "ucretsiz_ilk10": "İlk %10’daki ücretsiz oyunlar",
+    "ucretli_tumu": "Ücretli oyunlar (genel)",
+    "ucretli_ilk10": "İlk %10’daki ücretli oyunlar",
 }
-Q3_EN_AZ_OYUN = 20
+Q3_EKSEN_ADI = {
+    "ucretsiz_tumu": "Tipik ücretsiz<br>oyunlar",
+    "ucretsiz_ilk10": "İlk %10’daki<br>ücretsiz oyunlar",
+    "ucretli_tumu": "Ücretli oyunlar<br>(genel · tümü)",
+    "ucretli_ilk10": "İlk %10’daki<br>ücretli oyunlar",
+}
+Q3_EN_AZ_OYUN = 10
 ILK_ON = 10
 
 
@@ -373,18 +384,289 @@ def q2_figures(mq, sv, r):
     return [_q2_huni(r), _q2_egim(r)]
 
 
+def q2_oyun_arama_html(hedef_id=None):
+    """Soru 2 dağılım grafiğinde oyun adına göre mevcut noktayı bulup hover açan arama kutusu."""
+    kok_id = f"vr-q2-arama-{uuid4().hex[:8]}"
+    hedef_js = json.dumps(hedef_id)
+    return f"""
+<div id="{kok_id}" style="position:relative;margin:10px 0 12px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font:14px/1.45 Inter,'Segoe UI',sans-serif;color:#0f172a;">
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+    <label for="{kok_id}-girdi" style="font-weight:600;color:#1e293b;">Grafikte oyun ara:</label>
+    <div style="position:relative;flex:1 1 260px;min-width:200px;">
+      <input id="{kok_id}-girdi" type="text" autocomplete="off" placeholder="Oyun adı yazın (ör. Beat Saber)..."
+             style="width:100%;box-sizing:border-box;padding:7px 10px;border:1px solid #cbd5e1;border-radius:6px;font:14px/1.3 inherit;background:#fff;color:#0f172a;outline:none;">
+      <div id="{kok_id}-liste" style="display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 8px 20px rgba(15,23,42,0.12);z-index:999;max-height:240px;overflow-y:auto;"></div>
+    </div>
+    <button id="{kok_id}-bul" type="button" style="padding:7px 14px;border:none;border-radius:6px;background:#2563EB;color:#fff;font:600 13px/1.3 inherit;cursor:pointer;">Bul</button>
+    <button id="{kok_id}-temizle" type="button" style="padding:7px 12px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;color:#475569;font:500 13px/1.3 inherit;cursor:pointer;">Temizle</button>
+  </div>
+  <div id="{kok_id}-durum" style="margin-top:8px;font-size:13px;color:#475569;min-height:18px;"></div>
+  <div id="{kok_id}-diger" style="display:none;margin-top:6px;font-size:12px;color:#475569;flex-wrap:wrap;gap:6px;align-items:center;"></div>
+</div>
+<script>
+(function() {{
+  const kok = document.getElementById({json.dumps(kok_id)});
+  if (!kok) return;
+  const girdi = document.getElementById({json.dumps(kok_id + "-girdi")});
+  const liste = document.getElementById({json.dumps(kok_id + "-liste")});
+  const bulBtn = document.getElementById({json.dumps(kok_id + "-bul")});
+  const temizleBtn = document.getElementById({json.dumps(kok_id + "-temizle")});
+  const durum = document.getElementById({json.dumps(kok_id + "-durum")});
+  const diger = document.getElementById({json.dumps(kok_id + "-diger")});
+  const hedefId = {hedef_js};
+
+  const cozuci = document.createElement("textarea");
+  function htmlCoz(metin) {{
+    cozuci.innerHTML = metin == null ? "" : String(metin);
+    return cozuci.value;
+  }}
+  function norm(metin) {{
+    return String(metin || "").trim().replace(/\\s+/g, " ").toLocaleLowerCase("tr");
+  }}
+  function grafikBul() {{
+    if (hedefId) {{
+      const el = document.getElementById(hedefId);
+      if (el) return el;
+    }}
+    const adaylar = document.querySelectorAll(".plotly-graph-div, .js-plotly-plot");
+    for (const el of adaylar) {{
+      if (kok.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) return el;
+    }}
+    return null;
+  }}
+  function plotlyNesnesi() {{
+    return window.Plotly || (typeof Plotly !== "undefined" ? Plotly : null);
+  }}
+  function indeksle(gd) {{
+    if (!gd || !Array.isArray(gd.data)) return null;
+    const menus = (gd.layout && gd.layout.updatemenus && gd.layout.updatemenus[0] && gd.layout.updatemenus[0].buttons) || [];
+    const tracePlatform = new Map();
+    const traceBtn = new Map();
+    menus.forEach((btn, btnIdx) => {{
+      const vis = btn && btn.args && btn.args[0] && btn.args[0].visible;
+      if (Array.isArray(vis)) {{
+        vis.forEach((v, tIdx) => {{
+          if (v) {{
+            tracePlatform.set(tIdx, btn.label || "");
+            traceBtn.set(tIdx, btnIdx);
+          }}
+        }});
+      }}
+    }});
+    let aktifPlatform = null;
+    const kayitlar = [];
+    gd.data.forEach((tr, cIdx) => {{
+      if (!tr || tr.type !== "scattergl" || !Array.isArray(tr.text)) return;
+      const gorunur = tr.visible !== false;
+      const platform = tracePlatform.get(cIdx) || "Meta Quest";
+      if (gorunur && aktifPlatform === null) aktifPlatform = platform;
+      const btnIdx = traceBtn.has(cIdx) ? traceBtn.get(cIdx) : 0;
+      const konum = tr.name || "";
+      for (let pIdx = 0; pIdx < tr.text.length; pIdx++) {{
+        const ad = htmlCoz(tr.text[pIdx]);
+        const cd = Array.isArray(tr.customdata) && Array.isArray(tr.customdata[pIdx]) ? tr.customdata[pIdx] : ["", ""];
+        kayitlar.push({{
+          ad,
+          normAd: norm(ad),
+          platform,
+          btnIdx,
+          konum,
+          sayi: cd[0] || "",
+          puan: cd[1] || "",
+          x: Array.isArray(tr.x) ? tr.x[pIdx] : null,
+          y: Array.isArray(tr.y) ? tr.y[pIdx] : null,
+          curveNumber: cIdx,
+          pointNumber: pIdx,
+        }});
+      }}
+    }});
+    return {{ kayitlar, aktifPlatform, menus }};
+  }}
+  function ara(indeks, sorgu) {{
+    const q = norm(sorgu);
+    if (!q || !indeks) return [];
+    const eslesenler = [];
+    for (const k of indeks.kayitlar) {{
+      const idx = k.normAd.indexOf(q);
+      if (idx === -1) continue;
+      let oncelik = 3;
+      if (k.normAd === q) oncelik = 0;
+      else if (idx === 0) oncelik = 1;
+      else oncelik = 2;
+      const aktifBonus = k.platform === indeks.aktifPlatform ? 0 : 1;
+      eslesenler.push({{ k, oncelik, aktifBonus, xVal: Number(k.x) || 0 }});
+    }}
+    eslesenler.sort((a, b) =>
+      a.oncelik - b.oncelik ||
+      a.aktifBonus - b.aktifBonus ||
+      b.xVal - a.xVal ||
+      a.k.ad.localeCompare(b.k.ad, "tr")
+    );
+    return eslesenler.map((e) => e.k);
+  }}
+  function noktaHoverGoster(gd, P, m) {{
+    const hedef = [{{ curveNumber: m.curveNumber, pointNumber: m.pointNumber }}];
+    P.Fx.hover(gd, hedef);
+    requestAnimationFrame(() => {{
+      if (gd.querySelectorAll(".hoverlayer .hovertext").length === 0 && m.x != null && m.y != null) {{
+        P.Fx.hover(gd, {{ xval: m.x, yval: m.y }});
+      }}
+    }});
+  }}
+  function secVeGoster(m, tumEslesenler) {{
+    const gd = grafikBul();
+    const P = plotlyNesnesi();
+    if (!gd || !P || !P.Fx) {{
+      durum.innerHTML = '<span style="color:#b45309;">Grafik henüz yüklenmedi; birkaç saniye sonra tekrar deneyin.</span>';
+      return;
+    }}
+    const indeks = indeksle(gd);
+    liste.style.display = "none";
+    const etiket = m.platform === "Meta Quest" ? "Yıldız puanı" : "Olumlu oran";
+    const sayiAdi = m.platform === "Meta Quest" ? "Puan sayısı" : "Yorum sayısı";
+    durum.innerHTML =
+      '<span style="color:#15803d;font-weight:600;">&#10003; "' + htmlKacis(m.ad) + '" bulundu</span>' +
+      ' &mdash; <strong>' + htmlKacis(m.platform) + '</strong>' +
+      ' &middot; ' + sayiAdi + ': <strong>' + htmlKacis(m.sayi) + '</strong>' +
+      ' &middot; ' + etiket + ': <strong>' + htmlKacis(m.puan) + '</strong>' +
+      ' &middot; ' + htmlKacis(m.konum);
+
+    const digerleri = (tumEslesenler || []).filter((x) => x !== m).slice(0, 6);
+    if (digerleri.length) {{
+      diger.style.display = "flex";
+      diger.innerHTML = "<span>Diğer eşleşmeler:</span>";
+      digerleri.forEach((d) => {{
+        const b = document.createElement("button");
+        b.type = "button";
+        b.textContent = d.ad + " (" + d.platform + ")";
+        b.style.cssText = "padding:3px 8px;border:1px solid #cbd5e1;border-radius:999px;background:#fff;color:#1e293b;font:12px/1.3 inherit;cursor:pointer;";
+        b.addEventListener("click", () => {{
+          girdi.value = d.ad;
+          secVeGoster(d, tumEslesenler);
+        }});
+        diger.appendChild(b);
+      }});
+    }} else {{
+      diger.style.display = "none";
+      diger.innerHTML = "";
+    }}
+
+    if (indeks && m.platform !== indeks.aktifPlatform && indeks.menus[m.btnIdx]) {{
+      const btn = indeks.menus[m.btnIdx];
+      const yeniLayout = Object.assign({{}}, btn.args[1], {{ "updatemenus[0].active": m.btnIdx }});
+      Promise.resolve(P.update(gd, btn.args[0], yeniLayout)).then(() => {{
+        noktaHoverGoster(gd, P, m);
+      }});
+    }} else {{
+      noktaHoverGoster(gd, P, m);
+    }}
+  }}
+  function htmlKacis(s) {{
+    return String(s || "").replace(/[&<>"']/g, (c) => (
+      {{"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}}[c]
+    ));
+  }}
+  function onerileriCiz(sorgu) {{
+    const gd = grafikBul();
+    const indeks = indeksle(gd);
+    const sonuclar = ara(indeks, sorgu).slice(0, 8);
+    if (!sonuclar.length) {{
+      liste.style.display = "none";
+      liste.innerHTML = "";
+      return;
+    }}
+    liste.innerHTML = "";
+    sonuclar.forEach((m) => {{
+      const satir = document.createElement("div");
+      satir.style.cssText = "padding:7px 10px;cursor:pointer;border-bottom:1px solid #f1f5f9;display:flex;justify-content:space-between;gap:8px;align-items:center;";
+      satir.innerHTML =
+        '<span style="font-weight:500;color:#0f172a;">' + htmlKacis(m.ad) + '</span>' +
+        '<span style="font-size:12px;color:#64748b;white-space:nowrap;">' + htmlKacis(m.platform) + ' &middot; ' + htmlKacis(m.puan) + ' (' + htmlKacis(m.sayi) + ')</span>';
+      satir.addEventListener("mouseenter", () => {{ satir.style.background = "#eff6ff"; }});
+      satir.addEventListener("mouseleave", () => {{ satir.style.background = "#fff"; }});
+      satir.addEventListener("mousedown", (ev) => {{
+        ev.preventDefault();
+        girdi.value = m.ad;
+        secVeGoster(m, sonuclar);
+      }});
+      liste.appendChild(satir);
+    }});
+    liste.style.display = "block";
+  }}
+  function calistir() {{
+    const sorgu = girdi.value;
+    if (!norm(sorgu)) {{
+      temizle();
+      return;
+    }}
+    const gd = grafikBul();
+    const P = plotlyNesnesi();
+    if (!gd || !P) {{
+      durum.innerHTML = '<span style="color:#b45309;">Grafik henüz hazır değil; lütfen birkaç saniye sonra tekrar deneyin.</span>';
+      return;
+    }}
+    const indeks = indeksle(gd);
+    const sonuclar = ara(indeks, sorgu);
+    if (!sonuclar.length) {{
+      liste.style.display = "none";
+      diger.style.display = "none";
+      diger.innerHTML = "";
+      durum.innerHTML = '<span style="color:#dc2626;font-weight:600;">&#10007; "' + htmlKacis(sorgu.trim()) + '"</span> bu grafikte bulunamadı.';
+      if (P.Fx && P.Fx.unhover) P.Fx.unhover(gd);
+      return;
+    }}
+    secVeGoster(sonuclar[0], sonuclar);
+  }}
+  function temizle() {{
+    girdi.value = "";
+    liste.style.display = "none";
+    liste.innerHTML = "";
+    durum.innerHTML = "";
+    diger.style.display = "none";
+    diger.innerHTML = "";
+    const gd = grafikBul();
+    const P = plotlyNesnesi();
+    if (gd && P && P.Fx && P.Fx.unhover) P.Fx.unhover(gd);
+  }}
+
+  girdi.addEventListener("input", () => onerileriCiz(girdi.value));
+  girdi.addEventListener("focus", () => {{ if (norm(girdi.value)) onerileriCiz(girdi.value); }});
+  girdi.addEventListener("blur", () => {{ setTimeout(() => {{ liste.style.display = "none"; }}, 150); }});
+  girdi.addEventListener("keydown", (ev) => {{
+    if (ev.key === "Enter") {{
+      ev.preventDefault();
+      calistir();
+    }} else if (ev.key === "Escape") {{
+      temizle();
+    }}
+  }});
+  bulBtn.addEventListener("click", calistir);
+  temizleBtn.addEventListener("click", temizle);
+}})();
+</script>
+""".strip()
+
+
 def q3_compute(mq, sv):
-    """İş modeli ve metrik başına medyan ve %95 bootstrap aralığı."""
+    """Ücretsiz/ücretli tüm oyunlar ve ilk %10 için medyan ve %95 bootstrap aralığı."""
     sonuc = {}
     for platform, veri in _veriler(mq, sv):
+        alt_kumeler = {}
+        for on_ek, ucretsiz in (("ucretsiz", True), ("ucretli", False)):
+            parca = veri.loc[veri["ucretsiz"].eq(ucretsiz).fillna(False)]
+            alt_kumeler[f"{on_ek}_tumu"] = parca
+            pop = parca["aylik_populerlik"]
+            esik = pop.quantile(0.90)
+            alt_kumeler[f"{on_ek}_ilk10"] = parca.loc[pop.ge(esik).fillna(False)]
+
         sonuc[platform] = {}
         for metrik in ("aylik_populerlik", "kalite"):
             gruplar = {}
-            for model in IS_MODELLERI:
-                seri = veri.loc[veri["is_modeli"].eq(model), metrik].dropna().to_numpy(dtype=float)
+            for grup in Q3_GRUPLAR:
+                seri = alt_kumeler[grup][metrik].dropna().to_numpy(dtype=float)
                 if len(seri):
                     alt, ust = bootstrap_ci(seri, np.median)
-                    gruplar[model] = dict(n=len(seri), medyan=float(np.median(seri)), alt=alt, ust=ust)
+                    gruplar[grup] = dict(n=len(seri), medyan=float(np.median(seri)), alt=alt, ust=ust)
             sonuc[platform][metrik] = gruplar
     return sonuc
 
@@ -395,44 +677,48 @@ def _q3_liderler(gruplar):
     return [m for m, g in yeterli.items() if g["medyan"] == en_yuksek]
 
 
+def _q3_deger(platform, metrik, deger, basamak=1):
+    return _sayi(deger, basamak) if metrik == "aylik_populerlik" else _kalite_metni(platform, deger, basamak)
+
+
 def _q3_mesaj(r, metrik):
-    kazananlar = []
-    for platform in PLATFORMLAR:
-        gruplar = r[platform][metrik]
-        liderler = _q3_liderler(gruplar)
-        if not liderler:
-            continue
-        medyan = gruplar[liderler[0]]["medyan"]
-        deger = _sayi(medyan, 1) if metrik == "aylik_populerlik" else _kalite_metni(platform, medyan, 1)
-        modeller = []
-        for model in liderler:
-            fiyat, _, ek = MODEL_ADI[platform][model].partition(" + ")
-            fiyat = "ücretli" if fiyat == "Ücretli" else "ücretsiz"
-            if ek:
-                fiyat = ("uygulama içi satın alma sunan " if platform == QUEST else "ek paketli ") + fiyat
-            modeller.append(fiyat)
-        birim = " kişi/ay" if metrik == "aylik_populerlik" else ""
-        kazananlar.append(f"{_yer(platform)} {' ve '.join(modeller)} oyunlarda (<b>{deger}</b>{birim})")
-    ad = "aylık ilgi" if metrik == "aylik_populerlik" else "puan"
-    if not kazananlar:
-        return f"Karşılaştırma için en az {Q3_EN_AZ_OYUN} oyunlu grup bulunamadı."
-    return f"En az {Q3_EN_AZ_OYUN} oyunlu gruplarda tipik oyunun {ad} düzeyi {' ve '.join(kazananlar)} en yüksek."
+    mq_g = r[QUEST][metrik]
+    sv_g = r[STEAM][metrik]
+    mq_u10 = _q3_deger(QUEST, metrik, mq_g["ucretsiz_ilk10"]["medyan"])
+    mq_p10 = _q3_deger(QUEST, metrik, mq_g["ucretli_ilk10"]["medyan"])
+    sv_u10 = _q3_deger(STEAM, metrik, sv_g["ucretsiz_ilk10"]["medyan"])
+    sv_p10 = _q3_deger(STEAM, metrik, sv_g["ucretli_ilk10"]["medyan"])
+    if metrik == "aylik_populerlik":
+        return (
+            f"İlk %10’da ücretsizler önde: Meta Quest’te <b>{mq_u10}</b> (ücretli <b>{mq_p10}</b>), "
+            f"Steam’de <b>{sv_u10}</b> (ücretli <b>{sv_p10}</b>) kişi/ay."
+        )
+    return (
+        f"İlk %10’da puanlarda Meta Quest’te ücretsizler (<b>{mq_u10}</b>; ücretli <b>{mq_p10}</b>), "
+        f"Steam’de ücretliler (<b>{sv_p10}</b>; ücretsiz <b>{sv_u10}</b>) önde."
+    )
 
 
 def q3_text(r):
     mesaj = _q3_mesaj(r, "aylik_populerlik")
-    ek_satis = "uygulama içi satın alma" in mesaj and "ek paketli" in mesaj
+    mq_g = r[QUEST]["aylik_populerlik"]
+    sv_g = r[STEAM]["aylik_populerlik"]
+    mq_ut = _q3_deger(QUEST, "aylik_populerlik", mq_g["ucretsiz_tumu"]["medyan"])
+    mq_pt = _q3_deger(QUEST, "aylik_populerlik", mq_g["ucretli_tumu"]["medyan"])
+    sv_ut = _q3_deger(STEAM, "aylik_populerlik", sv_g["ucretsiz_tumu"]["medyan"])
+    sv_pt = _q3_deger(STEAM, "aylik_populerlik", sv_g["ucretli_tumu"]["medyan"])
+    sv_u10_n = sv_g["ucretsiz_ilk10"]["n"]
     yani = (
-        "İki pazarda da en çok ilgi gören grup ek satış sunan oyunlar; iş modelini seçerken yalnız giriş "
-        "fiyatını değil, oyuncuya sonradan ne sunacağınızı da planlayın."
-        if ek_satis else
-        "İş modelini seçerken her mağazada hangi satış seçeneğinin daha çok ilgi gördüğüne ayrı ayrı bakın."
+        "Ücretsiz model en üst %10’a girildiğinde çok daha yüksek aylık ilgi çekiyor; "
+        "ancak Meta Quest’te genel düzeyde ücretli oyunlar daha önde, Steam’de ise en çok ilgi gören ücretliler "
+        "daha yüksek memnuniyet koruyor."
     )
     return (
-        mesaj + f" <b>Yani:</b> {yani}",
-        "Nokta tipik oyunu, çizgi bu değerin ne kadar değişebileceğini gösterir. "
-        f"Soluk noktalar {Q3_EN_AZ_OYUN}’den az oyunlu gruplardır.",
-        "Steam sonuçları örneklemden gelir ve popüler oyunlara uygulama içi satın alma ya da ek paket sonradan eklenmiş olabilir.",
+        f"{mesaj} Genel düzeyde Meta Quest’te ücretliler (<b>{mq_pt}</b>; ücretsiz <b>{mq_ut}</b>), "
+        f"Steam’de ücretsizler (<b>{sv_ut}</b>; ücretli <b>{sv_pt}</b>) önde. <b>Yani:</b> {yani}",
+        "Nokta gruptaki tipik oyunu, yatay çizgi bu değerin olası aralığını gösterir. "
+        "İlk %10, kendi fiyat grubunda aylık ilgisi en yüksek %10’luk dilimdeki oyunlardır.",
+        f"Steam sonuçları örneklemden gelir ve ilk %10’daki ücretsiz grupta {sv_u10_n} oyun bulunduğu için belirsizlik aralığı daha geniştir.",
     )
 
 
@@ -440,7 +726,7 @@ def q3_figures(mq, sv, r):
     fig = make_subplots(rows=1, cols=2, subplot_titles=PLATFORMLAR, horizontal_spacing=0.29)
     panel_adlari = tuple(fig.layout.annotations)
     secimler = []
-    alt_baslik = "Satış seçeneklerine göre tipik oyun ve tahmin aralığı"
+    alt_baslik = "Ücretsiz ve ücretli oyunlarda genel (tipik) düzey ile ilk %10 karşılaştırması"
     for metrik, menu_adi in (("aylik_populerlik", "Aylık popülerlik"), ("kalite", "Kalite")):
         baslangic = len(fig.data)
         annotation = go.Figure(layout=dict(annotations=panel_adlari))
@@ -448,28 +734,41 @@ def q3_figures(mq, sv, r):
         aylik = metrik == "aylik_populerlik"
         for kolon, platform in enumerate(PLATFORMLAR, 1):
             gruplar = r[platform][metrik]
+            liderler = set(_q3_liderler(gruplar))
             olcek = 100 if not aylik and platform == STEAM else 1
             metin = _sayi if aylik else lambda deger: _kalite_metni(platform, deger)
             for az_oyun in (False, True):
-                modeller = [m for m, g in gruplar.items() if (g["n"] < Q3_EN_AZ_OYUN) == az_oyun]
-                if not modeller:
+                secili = [m for m in Q3_GRUPLAR if m in gruplar and (gruplar[m]["n"] < Q3_EN_AZ_OYUN) == az_oyun]
+                if not secili:
                     continue
-                istatistikler = [gruplar[m] for m in modeller]
+                istatistikler = [gruplar[m] for m in secili]
                 renk = "#CBD5E1" if az_oyun else PLATFORM_RENK[platform]
+                etiketler = [
+                    f"<b>{_q3_deger(platform, metrik, g['medyan'], 1)}</b>"
+                    if m in liderler else _q3_deger(platform, metrik, g["medyan"], 1)
+                    for m, g in zip(secili, istatistikler)
+                ]
                 fig.add_scatter(
                     x=[g["medyan"] * olcek for g in istatistikler],
-                    y=[IS_MODELLERI.index(m) for m in modeller],
-                    mode="markers", visible=aylik, showlegend=False,
-                    marker=dict(color=renk, size=12),
+                    y=[Q3_GRUPLAR.index(m) for m in secili],
+                    mode="markers+text", visible=aylik, showlegend=False,
+                    text=etiketler,
+                    textposition="top center",
+                    textfont=dict(size=11, color="#0F172A"),
+                    marker=dict(
+                        color=renk,
+                        size=[13 if m.endswith("_ilk10") else 11 for m in secili],
+                        symbol=["diamond" if m.endswith("_ilk10") else "circle" for m in secili],
+                    ),
                     error_x=dict(
                         type="data", symmetric=False, color=renk,
                         array=[max(0, g["ust"] - g["medyan"]) * olcek for g in istatistikler],
                         arrayminus=[max(0, g["medyan"] - g["alt"]) * olcek for g in istatistikler],
                     ),
                     customdata=[
-                        [MODEL_ADI[platform][m], metin(g["medyan"]), metin(g["alt"]), metin(g["ust"]),
-                         _sayi(g["n"]) + (" · az oyun" if az_oyun else "")]
-                        for m, g in zip(modeller, istatistikler)
+                        [Q3_GRUP_ADI[m], metin(g["medyan"]), metin(g["alt"]), metin(g["ust"]),
+                         _sayi(g["n"], 0) + (" · az oyun" if az_oyun else "")]
+                        for m, g in zip(secili, istatistikler)
                     ],
                     hovertemplate=f"<b>{platform} · %{{customdata[0]}}</b><br>Tipik oyun: %{{customdata[1]}}"
                                   "<br>%95 güven aralığı: %{customdata[2]} – %{customdata[3]}"
@@ -477,22 +776,16 @@ def q3_figures(mq, sv, r):
                     row=1, col=kolon,
                 )
             ek = "" if kolon == 1 else str(kolon)
-            for model in _q3_liderler(gruplar):
-                g = gruplar[model]
-                deger = _sayi(g["medyan"], 1) if aylik else _kalite_metni(platform, g["medyan"], 1)
-                sira = IS_MODELLERI.index(model)
-                _ok(annotation, g["medyan"] * olcek, sira, deger,
-                    xref=f"x{ek}", yref=f"y{ek}", ax=45, ay=29 if sira == 0 else -29)
             ust = max((g["ust"] for g in gruplar.values()), default=1)
-            aralik = [0, max(ust * 1.24, 0.1)] if aylik else (
-                [0.9, 5.5] if platform == QUEST else [-2, 112]
+            aralik = [-ust * 0.04, max(ust * 1.18, 0.1)] if aylik else (
+                [3.5, 5.1] if platform == QUEST else [60, 102]
             )
             eksenler[f"xaxis{ek}.range"] = aralik
             eksenler[f"xaxis{ek}.title.text"] = ETIKET["aylik_populerlik"] if aylik else KALITE_ADI[platform]
             eksenler[f"yaxis{ek}.ticktext"] = [
-                MODEL_ADI[platform][m].replace(" + ", "<br>+ ")
+                Q3_EKSEN_ADI[m]
                 + ("<br>(az oyun)" if m in gruplar and gruplar[m]["n"] < Q3_EN_AZ_OYUN else "")
-                for m in IS_MODELLERI
+                for m in Q3_GRUPLAR
             ]
         title = _fig_baslik(go.Figure(), _q3_mesaj(r, metrik), alt_baslik).layout.title
         layout = dict(eksenler, title=title.to_plotly_json(),
@@ -502,10 +795,11 @@ def q3_figures(mq, sv, r):
     for kolon, ek in enumerate(("", "2"), 1):
         fig.update_xaxes(range=ilk[f"xaxis{ek}.range"], title_text=ilk[f"xaxis{ek}.title.text"], row=1, col=kolon)
         fig.update_yaxes(
-            range=[len(IS_MODELLERI) - 0.4, -0.6], tickmode="array",
-            tickvals=list(range(len(IS_MODELLERI))), ticktext=ilk[f"yaxis{ek}.ticktext"],
+            range=[len(Q3_GRUPLAR) - 0.4, -0.6], tickmode="array",
+            tickvals=list(range(len(Q3_GRUPLAR))), ticktext=ilk[f"yaxis{ek}.ticktext"],
             tickfont=dict(size=11), automargin=True, row=1, col=kolon,
         )
+        fig.add_hline(y=1.5, line_dash="dot", line_color="#CBD5E1", line_width=1, row=1, col=kolon)
     fig.update_layout(title=ilk["title"], annotations=ilk["annotations"], margin=dict(t=125), height=560)
     _menu(fig, [
         dict(label=ad, method="update", args=[dict(visible=[a <= j < b for j in range(len(fig.data))]), layout])

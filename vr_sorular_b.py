@@ -236,8 +236,161 @@ def _log_eksen(alt, ust, eksen_adi=None):
 # SORU 6 · Büyük yayıncı avantajı
 # ---------------------------------------------------------------------------
 
+def _q6_etiket_sec(df_buyuk, x_min, x_max, y_min_log, y_max_log, max_etiket=9):
+    """5+ oyunlu yayıncılar arasından üst üste binmeyen en belirgin isimleri seçer."""
+    if df_buyuk.empty:
+        return set()
+    x_span = max(x_max - x_min, 1e-6)
+    y_span = max(y_max_log - y_min_log, 1e-6)
+    sirali = df_buyuk.assign(
+        _skor=np.log1p(df_buyuk["n_oyun"]) * 1.35 + np.log10(df_buyuk["med_pop"].clip(lower=0.1))
+    ).sort_values(["_skor", "n_oyun", "med_pop"], ascending=[False, False, False])
+
+    secilen = set()
+    konumlar = []
+    for _, row in sirali.iterrows():
+        if len(secilen) >= max_etiket:
+            break
+        xn = (float(row["x_kal"]) - x_min) / x_span
+        yn = (np.log10(max(float(row["med_pop"]), 1e-3)) - y_min_log) / y_span
+        if all(abs(xn - px) >= 0.13 or abs(yn - py) >= 0.085 for px, py in konumlar):
+            secilen.add(row["yayinci"])
+            konumlar.append((xn, yn))
+    return secilen
+
+
+def _q6_orneklem_sec(df_grup, sinir):
+    """Kalabalık gruplarda animasyonu akıcı tutmak için deterministik temsilci seçimi."""
+    if len(df_grup) <= sinir:
+        return df_grup
+    sirali = df_grup.sort_values(["med_pop", "x_kal", "yayinci"], ascending=[False, False, True])
+    ust_n = min(24, sinir // 4)
+    alt_n = min(12, sinir // 8)
+    orta = sirali.iloc[ust_n : len(sirali) - alt_n]
+    kalan = sinir - ust_n - alt_n
+    if len(orta) > kalan > 0:
+        indeks = np.linspace(0, len(orta) - 1, kalan, dtype=int)
+        orta = orta.iloc[indeks]
+    return pd.concat([sirali.iloc[:ust_n], orta, sirali.iloc[len(sirali) - alt_n :]], ignore_index=True)
+
+
+def _q6_animasyon_hesapla(mq, sv, esikler):
+    """Her yıl (o yıla kadar kümülatif) için yayıncı baloncukları ve grup medyan eğrileri."""
+    platform_verileri = {}
+    ortak_yil_kumesi = None
+    for platform, veri in _veriler(mq, sv):
+        s = veri.loc[
+            veri["yayinci"].notna()
+            & veri["kalite"].notna()
+            & veri["aylik_populerlik"].notna()
+            & veri["aylik_populerlik"].gt(0)
+            & veri["cikis_yili"].notna()
+        ].copy()
+        s["_yil"] = s["cikis_yili"].astype(int)
+        platform_verileri[platform] = s
+        yillar_p = set(s["_yil"].unique())
+        ortak_yil_kumesi = yillar_p if ortak_yil_kumesi is None else (ortak_yil_kumesi & yillar_p)
+
+    yillar = [int(y) for y in sorted(ortak_yil_kumesi)] if ortak_yil_kumesi else []
+    x_aralik = {QUEST: (1.5, 5.15), STEAM: (25.0, 103.0)}
+
+    tum_pop = []
+    for platform, s in platform_verileri.items():
+        if len(s):
+            tum_pop.extend(s["aylik_populerlik"].quantile([0.02, 0.995]).tolist())
+    y_alt = max(min(tum_pop) * 0.55 if tum_pop else 0.08, 0.05)
+    y_ust = max(tum_pop) * 1.85 if tum_pop else 5000.0
+    y_min_log, y_max_log = float(np.log10(y_alt)), float(np.log10(y_ust))
+
+    kareler = {p: {} for p in PLATFORMLAR}
+    max_oyun = 5
+
+    for platform, s in platform_verileri.items():
+        q33, q67 = esikler[platform]
+        x_min, x_max = x_aralik[platform]
+        band_merkez = [
+            (x_min + _kalite_degeri(platform, q33)) / 2.0,
+            (_kalite_degeri(platform, q33) + _kalite_degeri(platform, q67)) / 2.0,
+            (_kalite_degeri(platform, q67) + x_max) / 2.0,
+        ]
+        s_sirali = s.sort_values("aylik_populerlik", ascending=False)
+        for yil in yillar:
+            sub = s_sirali.loc[s_sirali["_yil"].le(yil)]
+            if sub.empty:
+                kareler[platform][yil] = dict(gruplar={g: [] for g in YAYINCI_GRUPLARI}, medyan={})
+                continue
+            ozet = (
+                sub.groupby("yayinci", sort=False)
+                .agg(
+                    n_oyun=("baslik", "size"),
+                    med_kal=("kalite", "median"),
+                    med_pop=("aylik_populerlik", "median"),
+                    en_pop_oyun=("baslik", "first"),
+                )
+                .reset_index()
+            )
+            ozet["x_kal"] = ozet["med_kal"].map(lambda v: _kalite_degeri(platform, v))
+            ozet["grup"] = pd.cut(
+                ozet["n_oyun"], [0, 1, 4, np.inf], labels=list(YAYINCI_GRUPLARI)
+            ).astype(str)
+            if len(ozet):
+                max_oyun = max(max_oyun, int(ozet["n_oyun"].max()))
+
+            etiketliler = _q6_etiket_sec(
+                ozet.loc[ozet["grup"].eq("5+")], x_min, x_max, y_min_log, y_max_log, max_etiket=9
+            )
+
+            gruplar = {}
+            for grup, sinir in (("1", 120), ("2–4", 180), ("5+", 9999)):
+                df_g = _q6_orneklem_sec(ozet.loc[ozet["grup"].eq(grup)], sinir)
+                kayitlar = []
+                for _, row in df_g.iterrows():
+                    ad = _temiz_ad(row["yayinci"])
+                    kayitlar.append(dict(
+                        yayinci=ad,
+                        x=float(np.clip(row["x_kal"], x_min + 0.02, x_max - 0.02)),
+                        y=float(np.clip(row["med_pop"], y_alt * 1.05, y_ust * 0.95)),
+                        n_oyun=int(row["n_oyun"]),
+                        kalite_str=_kalite_metni(platform, row["med_kal"]),
+                        pop_str=_sayi(row["med_pop"], 2),
+                        en_pop_oyun=_kisa_ad(row["en_pop_oyun"], 28),
+                        etiket=escape(_kisa_ad(ad, 18)) if row["yayinci"] in etiketliler else "",
+                    ))
+                gruplar[grup] = kayitlar
+
+            # O yıla kadar oyun bazlı kalite bandı × yayıncı grubu medyanları (1 oyun vs 5+ oyun)
+            sub_band = sub.assign(
+                _grup=sub["yayinci"].map(ozet.set_index("yayinci")["grup"]),
+                _band=pd.cut(sub["kalite"], bins=[-np.inf, q33, q67, np.inf], labels=list(KALITE_BANTLARI)),
+            )
+            medyan = {}
+            for grup in ("1", "5+"):
+                xs, ys, metinler = [], [], []
+                for band, bx in zip(KALITE_BANTLARI, band_merkez):
+                    alt_v = sub_band.loc[sub_band["_band"].eq(band) & sub_band["_grup"].eq(grup)]
+                    if len(alt_v) >= 3:
+                        m = float(np.median(alt_v["aylik_populerlik"]))
+                        xs.append(bx)
+                        ys.append(float(np.clip(m, y_alt * 1.05, y_ust * 0.95)))
+                        metinler.append([
+                            platform, str(yil), YAYINCI_ETIKET[grup], band,
+                            _sayi(m, 2), fmt_sayi(len(alt_v), 0), fmt_sayi(alt_v["yayinci"].nunique(), 0),
+                        ])
+                medyan[grup] = dict(x=xs, y=ys, custom=metinler)
+
+            kareler[platform][yil] = dict(gruplar=gruplar, medyan=medyan)
+
+    return dict(
+        yillar=yillar,
+        kareler=kareler,
+        x_aralik=x_aralik,
+        y_aralik=(y_alt, y_ust),
+        max_oyun=max_oyun,
+    )
+
+
 def q6_compute(mq, sv):
-    """Kalite bandı × yayıncı büyüklüğü için medyan aylık popülerlik ve yayıncı kümeli CI."""
+    """Kalite bandı × yayıncı büyüklüğü için medyan aylık popülerlik, CI ve yıllık animasyon verisi."""
     satirlar = {}
     band_aralik = {}
     esikler = {}
@@ -306,6 +459,8 @@ def q6_compute(mq, sv):
             med_harita[("Düşük kalite", "5+")] / med_harita[("Düşük kalite", "1")]
         )
 
+    anim = _q6_animasyon_hesapla(mq, sv, esikler)
+
     return dict(
         satirlar=satirlar,
         band_aralik=band_aralik,
@@ -313,6 +468,7 @@ def q6_compute(mq, sv):
         oran_yuksek=oran_yuksek,
         oran_orta=oran_orta,
         oran_dusuk=oran_dusuk,
+        anim=anim,
         steam_orneklem_adedi=len(sv) + sv.attrs.get("tarihsiz_satir", 0),
     )
 
@@ -335,8 +491,9 @@ def q6_text(r):
         "<b>Yani:</b> Benzer oyunların gördüğü ilgiyi kıyaslarken yayıncıların oyun sayısına ve grafikteki aralıkların örtüşüp örtüşmediğine bakın."
     )
     okuma = (
-        "Noktalar tipik oyunun aylık ilgisini, çizgiler bu değerin ne kadar değişebileceğini gösterir. "
-        "Yeşil karo ile gri daire büyük ve tek oyunlu yayıncı gruplarını gösterir."
+        "İlk grafikte Oynat düğmesi ve yıl kaydırıcısıyla yayıncıların yıllara göre büyümesini ve öne çıkan yayıncı isimlerini izleyebilirsiniz; "
+        "balon boyutu o yıla kadar çıkan oyun sayısını, çizgiler ise 1 oyunlu ve 5+ oyunlu grup medyanlarını gösterir. "
+        "İkinci grafikte noktalar tipik oyunun aylık ilgisini, çizgiler %95 güven aralığını gösterir."
     )
     dikkat = (
         f"Steam’de yayıncı büyüklüğü, yayıncının {fmt_sayi(r['steam_orneklem_adedi'], 0)} oyunluk örneklemdeki oyun sayısıdır."
@@ -344,8 +501,214 @@ def q6_text(r):
     return mesaj, okuma, dikkat
 
 
-def q6_figures(mq, sv, r):
-    """Gruplu nokta-aralık grafiği: kalite bandı × yayıncı büyüklüğü (MQ ve SV yan yana)."""
+def _q6_animasyon_kare(r, yil):
+    """Tek bir yıl karesi için iki platformun yayıncı baloncukları ve grup medyan eğrilerini döndürür."""
+    anim = r["anim"]
+    izler = []
+    for platform in PLATFORMLAR:
+        kare = anim["kareler"][platform][yil]
+        for grup in YAYINCI_GRUPLARI:
+            kayitlar = kare["gruplar"][grup]
+            if grup == "1":
+                boyutlar = [6.5] * len(kayitlar)
+            elif grup == "2–4":
+                boyutlar = [8.0 + k["n_oyun"] * 2.2 for k in kayitlar]
+            else:
+                boyutlar = [13.0 + np.sqrt(k["n_oyun"]) * 5.2 for k in kayitlar]
+            custom = [
+                [
+                    escape(k["yayinci"]),
+                    platform,
+                    str(yil),
+                    YAYINCI_ETIKET[grup],
+                    fmt_sayi(k["n_oyun"], 0),
+                    k["kalite_str"],
+                    k["pop_str"],
+                    escape(k["en_pop_oyun"]),
+                ]
+                for k in kayitlar
+            ]
+            iz_kwargs = dict(
+                x=[k["x"] for k in kayitlar],
+                y=[k["y"] for k in kayitlar],
+                ids=[f"{platform}:{grup}:{k['yayinci']}" for k in kayitlar],
+                marker=dict(size=boyutlar),
+                customdata=custom,
+            )
+            if grup == "5+":
+                iz_kwargs["text"] = [k["etiket"] for k in kayitlar]
+            izler.append(go.Scatter(**iz_kwargs))
+
+        for grup in ("1", "5+"):
+            m = kare["medyan"][grup]
+            izler.append(go.Scatter(
+                x=m["x"],
+                y=m["y"],
+                customdata=m["custom"],
+            ))
+    return izler
+
+
+def _q6_platform_duzen(r, platform):
+    """Seçili platform için X ekseni, kalite bandı dikey çizgileri ve üst bant etiketleri."""
+    x_min, x_max = r["anim"]["x_aralik"][platform]
+    q33, q67 = r["esikler"][platform]
+    x1, x2 = _kalite_degeri(platform, q33), _kalite_degeri(platform, q67)
+    xaxis = dict(
+        title=dict(text=f"Yayıncının medyan kalitesi · {KALITE_ADI[platform]}"),
+        range=[x_min, x_max],
+        ticksuffix="%" if platform == STEAM else "",
+    )
+    shapes = [
+        dict(
+            type="line", xref="x", yref="paper", x0=x_deger, x1=x_deger, y0=0, y1=1,
+            line=dict(color="#CBD5E1", width=1.2, dash="dot"),
+        )
+        for x_deger in (x1, x2)
+    ]
+    merkezler = [(x_min + x1) / 2.0, (x1 + x2) / 2.0, (x2 + x_max) / 2.0]
+    annotations = [
+        dict(
+            x=bx, y=1.01, xref="x", yref="paper", yanchor="bottom", xanchor="center",
+            text=f"<span style='color:#64748B;font-size:11px'><b>{band}</b> ({r['band_aralik'][platform][band]})</span>",
+            showarrow=False,
+        )
+        for band, bx in zip(KALITE_BANTLARI, merkezler)
+    ]
+    return dict(xaxis=xaxis, shapes=shapes, annotations=annotations)
+
+
+def _q6_animasyon(r, kisa_baslik):
+    """Yıl yıl hareketli yayıncı baloncuk grafiği (Meta Quest / Steam geçişli, yayıncı isimli)."""
+    anim = r["anim"]
+    yillar = anim["yillar"]
+    son_yil = yillar[-1]
+    izler = _q6_animasyon_kare(r, son_yil)
+
+    hover_yayinci = (
+        "<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
+        "%{customdata[2]} yılına kadar: <b>%{customdata[4]} oyun</b> (%{customdata[3]})<br>"
+        "Medyan kalite: %{customdata[5]}<br>"
+        "Tipik oyun aylık ilgisi: %{customdata[6]}<br>"
+        "Öne çıkan oyun: %{customdata[7]}"
+        "<extra></extra>"
+    )
+    hover_medyan = (
+        "<b>%{customdata[0]} · %{customdata[2]} medyanı (%{customdata[1]})</b><br>"
+        "Kalite grubu: %{customdata[3]}<br>"
+        "Tipik oyun aylık ilgisi: %{customdata[4]}<br>"
+        "Kapsam: %{customdata[5]} oyun · %{customdata[6]} yayıncı"
+        "<extra></extra>"
+    )
+
+    for p_idx, platform in enumerate(PLATFORMLAR):
+        taban = p_idx * 5
+        gorunur = platform == QUEST
+        # 0: 1 oyun, 1: 2–4 oyun, 2: 5+ oyun (isimli)
+        izler[taban + 0].update(
+            name="1 oyun", mode="markers", visible=gorunur, legendgroup="1",
+            marker=dict(color=YAYINCI_RENK["1"], opacity=0.32, symbol="circle", line=dict(width=0)),
+            hovertemplate=hover_yayinci,
+        )
+        izler[taban + 1].update(
+            name="2–4 oyun", mode="markers", visible=gorunur, legendgroup="2–4",
+            marker=dict(color=YAYINCI_RENK["2–4"], opacity=0.58, symbol="circle",
+                        line=dict(width=0.9, color="white")),
+            hovertemplate=hover_yayinci,
+        )
+        izler[taban + 2].update(
+            name="5+ oyun (büyük yayıncı)", mode="markers+text", visible=gorunur, legendgroup="5+",
+            textposition="top center",
+            textfont=dict(size=10.5, color="#065F46"),
+            marker=dict(color=YAYINCI_RENK["5+"], opacity=0.84, symbol="circle",
+                        line=dict(width=1.4, color="white")),
+            hovertemplate=hover_yayinci,
+        )
+        # 3: 1 oyun bant medyan eğrisi, 4: 5+ oyun bant medyan eğrisi
+        izler[taban + 3].update(
+            name="1 oyun grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med1",
+            line=dict(color="#64748B", width=2.4, dash="dash"),
+            marker=dict(size=9, color="#64748B", symbol="circle", line=dict(width=1.4, color="white")),
+            hovertemplate=hover_medyan,
+        )
+        izler[taban + 4].update(
+            name="5+ oyun grup medyanı", mode="lines+markers", visible=gorunur, legendgroup="med5",
+            line=dict(color="#047857", width=3.0),
+            marker=dict(size=11, color="#047857", symbol="diamond", line=dict(width=1.5, color="white")),
+            hovertemplate=hover_medyan,
+        )
+
+    fig = go.Figure(izler)
+    hareket = dict(mode="immediate", frame=dict(duration=750, redraw=True), transition=dict(duration=550))
+    bekle = dict(mode="immediate", frame=dict(duration=0, redraw=False), transition=dict(duration=0))
+    fig.frames = [
+        go.Frame(name=str(yil), data=_q6_animasyon_kare(r, yil), traces=list(range(len(izler))))
+        for yil in yillar
+    ]
+
+    duzenler = {p: _q6_platform_duzen(r, p) for p in PLATFORMLAR}
+    y_alt, y_ust = anim["y_aralik"]
+    fig.update_yaxes(**_log_eksen(y_alt, y_ust, ETIKET["aylik_populerlik"]))
+    fig.update_layout(**duzenler[QUEST])
+
+    platform_butonlari = [
+        dict(
+            label=p,
+            method="update",
+            args=[
+                dict(visible=[i // 5 == idx for i in range(len(izler))]),
+                duzenler[p],
+            ],
+        )
+        for idx, p in enumerate(PLATFORMLAR)
+    ]
+
+    fig.update_layout(
+        height=650,
+        margin=dict(l=72, r=32, t=148, b=155),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.08,
+            xanchor="left",
+            x=0.0,
+            font=dict(size=11.5),
+        ),
+        updatemenus=[
+            dict(
+                type="buttons", direction="right", showactive=False,
+                x=0.0, y=-0.22, xanchor="left", yanchor="top",
+                buttons=[
+                    dict(label="▶ Oynat", method="animate", args=[None, dict(hareket, fromcurrent=False)]),
+                    dict(label="⏸ Durdur", method="animate", args=[[None], bekle]),
+                ],
+            ),
+            dict(
+                type="buttons", direction="right", showactive=True, active=0,
+                x=1.0, xanchor="right", y=1.14, yanchor="bottom",
+                bgcolor="#F8FAFC", bordercolor="#CBD5E1",
+                font=dict(size=12, color="#0F172A"),
+                buttons=platform_butonlari,
+            ),
+        ],
+        sliders=[dict(
+            active=len(yillar) - 1,
+            currentvalue=dict(prefix="Yıl (kümülatif): ", font=dict(size=13, color="#0F172A")),
+            x=0.0, len=1.0, y=-0.10, yanchor="top", pad=dict(t=12),
+            transition=dict(duration=550),
+            steps=[dict(label=str(yil), method="animate", args=[[str(yil)], hareket]) for yil in yillar],
+        )],
+    )
+    _fig_baslik(
+        fig,
+        kisa_baslik,
+        f"Yıllara göre yayıncıların kalite ve aylık ilgi haritası ({yillar[0]}–{son_yil} kümülatif; balon boyutu = oyun sayısı)",
+    )
+    return fig
+
+
+def _q6_statik_ozet(r, kisa_baslik):
+    """Gruplu nokta-aralık grafiği: kalite bandı × yayıncı büyüklüğü (MQ ve SV yan yana, %95 CI)."""
     fig = make_subplots(
         rows=1, cols=2, subplot_titles=_panel_basliklari(), horizontal_spacing=0.10,
     )
@@ -447,14 +810,13 @@ def q6_figures(mq, sv, r):
                 ay=-38 if col_i == 1 else -44,
             )
 
-    kisa_baslik = "Yüksek puanlı oyunlarda " + ", ".join(f"{_yer(p)} {_q6_yuksek_sonuc(r, p)}" for p in PLATFORMLAR)
     _fig_baslik(
         fig,
         kisa_baslik,
         "Kalite grubu ve yayıncı büyüklüğüne göre tipik oyunun aylık ilgisi (%95 güven aralığı ile)",
     )
     fig.update_layout(
-        height=560,
+        height=540,
         margin=dict(l=72, r=32, t=136, b=82),
         legend=dict(
             title_text="Yayıncı büyüklüğü",
@@ -465,7 +827,15 @@ def q6_figures(mq, sv, r):
             x=0.5,
         ),
     )
-    return [fig]
+    return fig
+
+
+def q6_figures(mq, sv, r):
+    """Soru 6 için yıl yıl animasyonlu yayıncı haritası ve %95 güven aralıklı özet grafik."""
+    kisa_baslik = "Yüksek puanlı oyunlarda " + ", ".join(
+        f"{_yer(p)} {_q6_yuksek_sonuc(r, p)}" for p in PLATFORMLAR
+    )
+    return [_q6_animasyon(r, kisa_baslik), _q6_statik_ozet(r, kisa_baslik)]
 
 
 # ---------------------------------------------------------------------------
