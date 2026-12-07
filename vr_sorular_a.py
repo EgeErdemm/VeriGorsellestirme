@@ -148,10 +148,12 @@ def q1_figures(mq, sv, r):
         x=[0, 100], y=[0, 100], mode="lines", name="Tam eşitlik",
         line=dict(color=NOTR, dash="dot"), hoverinfo="skip",
     ))
+    ucretli_renk = {"Meta Quest": "#7C3AED", "Steam VR": "#16A34A"}
     for (platform, grup), deger in r["egriler"].items():
+        renk = PLATFORM_RENK[platform] if grup == "Ücretsiz" else ucretli_renk.get(platform, PLATFORM_RENK[platform])
         lorenz.add_scatter(
             x=deger["x"], y=deger["y"], mode="lines", name=f"{platform} · {grup}",
-            line=dict(color=PLATFORM_RENK[platform], width=3, dash="solid" if grup == "Ücretsiz" else "dash"),
+            line=dict(color=renk, width=3, dash="solid" if grup == "Ücretsiz" else "dash"),
             meta=f"{platform} · {grup}",
             hovertemplate="<b>%{meta}</b><br>Oyun payı: %{x:.1f}%"
                           "<br>İlgi payı: %{y:.1f}%<extra></extra>",
