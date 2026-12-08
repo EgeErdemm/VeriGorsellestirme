@@ -248,8 +248,9 @@ def show_source_cards(mq, sv):
     kaynaklar = (
         (
             "Meta Quest", mq,
-            "VR mağazasının neredeyse tamamı. Veriler QuestStoreDB mağaza kayıtlarından "
-            "ve OculusDB uygulama bilgilerinden geliyor.",
+            "QuestStoreDB’de en çok puan alan kayıtlardan derlenen, en az "
+            f"{fmt_sayi(mq['populerlik'].min(), 0)} puanlı {fmt_sayi(len(mq), 0)} oyun. Hiç puan almamış veya "
+            "çok az puanlı oyunlar kapsam dışında. Ek uygulama bilgileri OculusDB’den geliyor.",
         ),
         (
             "Steam", sv,

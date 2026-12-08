@@ -2,8 +2,8 @@
 
 İşlevler:
 - oneri_compute(mq, sv) -> hesaplanan öneriler, değerlendirme ölçüleri ve ağ verisi
-- oneri_figures(mq, sv, r) -> [secmeli_fig, ag_fig, degerlendirme_fig]
-- oneri_text(r) -> [(mesaj, okuma, dikkat), (mesaj, okuma, dikkat), (mesaj, okuma, dikkat)]
+- oneri_figures(mq, sv, r) -> [degerlendirme_fig, ag_fig]
+- oneri_text(r) -> [(mesaj, okuma, dikkat), (mesaj, okuma, dikkat)]
 - oneri_arama_html(r) -> yazarak oyun seçilen, iki mağazada da çalışan öneri arama kutusu (HTML)
 
 Meta Quest ve Steam verileri ayrı ayrı modellenir; satır düzeyinde birleştirilmez.
@@ -32,8 +32,9 @@ STEAM_NOTU = "Steam verisi tüm mağaza değil, en görünür dilimden rastgele 
 ONERI_MIN_POP = 30
 ONERI_K = 5
 SECMELI_N = 10
-AG_N = 25
+AG_N = 20
 AG_KOMSU_K = 2
+AG_ESIK = 0.60  # ağda çizgi çizmek için en düşük benzerlik
 RASTGELE_TEKRAR = 5
 RANDOM_STATE = 42
 
@@ -95,23 +96,6 @@ _SURUM_EK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Benzerlik ağı için okunur, renk körlüğü dostu tür paleti
-_TUR_PALETI = (
-    "#2563EB",  # mavi
-    "#EA580C",  # turuncu
-    "#16A34A",  # yeşil
-    "#9333EA",  # mor
-    "#DC2626",  # kırmızı
-    "#0891B2",  # camgöbeği
-    "#CA8A04",  # hardal
-    "#DB2777",  # pembe
-    "#4F46E5",  # çivit
-    "#0D9488",  # petrol
-    "#65A30D",  # zeytin
-    "#64748B",  # arduvaz
-)
-
-
 def _veriler(mq, sv):
     return ((QUEST, mq), (STEAM, sv))
 
@@ -121,7 +105,7 @@ def _yer(platform):
 
 
 def _temiz_ad(ad):
-    metin = unicodedata.normalize("NFKC", str(ad))
+    metin = unicodedata.normalize("NFKC", re.sub("[™®©]", "", str(ad)))  # NFKC ™ işaretini "TM" yapar
     metin = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", metin)
     return " ".join(metin.split())
 
@@ -138,44 +122,6 @@ def _sayi(deger, basamak=1):
     if basamak > 0:
         metin = metin.rstrip("0").rstrip(".")
     return metin.translate(str.maketrans(",.", ".,"))
-
-
-def _tr_iyelik(sayi_metni):
-    """Türkçe biçimli sayı sonuna doğru 3. tekil iyelik ekini (’i/’si/’ı/’sı/’u/’ü) döndürür."""
-    metin = str(sayi_metni)
-    parca = metin.split(",")[-1]
-    rakamlar = [c for c in parca if c.isdigit()]
-    if not rakamlar:
-        return "’i"
-    son = rakamlar[-1]
-    if son == "0" and len(rakamlar) >= 2 and any(c != "0" for c in rakamlar):
-        return {
-            "1": "’u", "2": "’si", "3": "’u", "4": "’ı", "5": "’si",
-            "6": "’ı", "7": "’i", "8": "’i", "9": "’ı", "0": "’ü",
-        }.get(rakamlar[-2], "’ı")
-    return {
-        "0": "’ı", "1": "’i", "2": "’si", "3": "’ü", "4": "’ü",
-        "5": "’i", "6": "’sı", "7": "’si", "8": "’i", "9": "’u",
-    }[son]
-
-
-def _tr_karsi(sayi_metni):
-    """Türkçe biçimli sayı sonuna doğru yönelme ekini (’e/’ye/’a/’ya) döndürür."""
-    metin = str(sayi_metni)
-    parca = metin.split(",")[-1]
-    rakamlar = [c for c in parca if c.isdigit()]
-    if not rakamlar:
-        return "’e"
-    son = rakamlar[-1]
-    if son == "0" and len(rakamlar) >= 2 and any(c != "0" for c in rakamlar):
-        return {
-            "1": "’a", "2": "’ye", "3": "’a", "4": "’a", "5": "’ye",
-            "6": "’a", "7": "’e", "8": "’e", "9": "’a", "0": "’e",
-        }.get(rakamlar[-2], "’a")
-    return {
-        "0": "’a", "1": "’e", "2": "’ye", "3": "’e", "4": "’e",
-        "5": "’e", "6": "’ya", "7": "’ye", "8": "’e", "9": "’a",
-    }[son]
 
 
 def _fiyat_metni(deger):
@@ -224,10 +170,6 @@ def _baslik_metni(mesaj, alt):
         f"<b>{escape(temiz)}</b><br>"
         f"<span style='font-size:13px;color:#475569'>{escape(alt)}</span>"
     )
-
-
-def _panel_basliklari():
-    return [f"<b style='color:{PLATFORM_RENK[p]}'>{escape(p)}</b>" for p in PLATFORMLAR]
 
 
 def _tur_matrisi(df):
@@ -795,596 +737,235 @@ def oneri_compute(mq, sv):
     )
 
 
-def _secmeli_figure(r):
-    """Grafik 1: Çevrimdışı açılır menülü, 5 önerilik yatay çubuk grafiği."""
+def _ag_yerlesimi(dugumler, kenarlar):
+    """Bağlı oyunları birbirine yaklaştırır, etiketleri çakıştırmaz; bağsız oyunları alt sıraya dizer."""
+    n = len(dugumler)
+    bagli = sorted({u for e in kenarlar for u in (e["kaynak"], e["hedef"])})
+    yalniz = [i for i in range(n) if i not in bagli]
+    konum = np.array([[d["x"], d["y"]] for d in dugumler], dtype=float)
+    if bagli:
+        yer = {u: i for i, u in enumerate(bagli)}
+        P = konum[bagli].copy()
+        ideal = 1.1 / np.sqrt(len(bagli))
+        for adim in range(400):  # yay modeli: bağlılar çeker, hepsi birbirini iter
+            fark = P[:, None, :] - P[None, :, :]
+            uzak = np.maximum(np.linalg.norm(fark, axis=2), 0.02)
+            kuvvet = (fark / uzak[..., None] * (ideal ** 2 / uzak)[..., None]).sum(axis=1)
+            for e in kenarlar:
+                a, b = yer[e["kaynak"]], yer[e["hedef"]]
+                cekim = (P[a] - P[b]) * np.linalg.norm(P[a] - P[b]) / ideal
+                kuvvet[a] -= cekim
+                kuvvet[b] += cekim
+            kuvvet -= 0.6 * P
+            boy = np.maximum(np.linalg.norm(kuvvet, axis=1, keepdims=True), 1e-9)
+            P += kuvvet / boy * np.minimum(boy, 0.08 * (1 - adim / 400))
+
+        def sigdir(Q):
+            alt, ust = Q.min(axis=0), Q.max(axis=0)
+            return (Q - (alt + ust) / 2) / np.maximum((ust - alt) / 2, 1e-9)
+
+        P = sigdir(P)
+        for _ in range(300):  # etiket kutuları (geniş ve alçak) üst üste binmesin
+            hareket = False
+            for i in range(len(P)):
+                for j in range(i + 1, len(P)):
+                    dx, dy = P[i] - P[j]
+                    if abs(dx) < 0.36 and abs(dy) < 0.19:
+                        it = 0.5 * (0.19 - abs(dy)) + 0.002
+                        yon = 1.0 if dy >= 0 else -1.0
+                        P[i, 1] += yon * it
+                        P[j, 1] -= yon * it
+                        hareket = True
+            if not hareket:
+                break
+        konum[bagli] = sigdir(P)
+    for sira, i in enumerate(yalniz):  # satır başına en çok 5 oyun, adlar çakışmasın
+        satir, sutun = divmod(sira, 5)
+        konum[i] = [-0.88 + 0.44 * sutun, -1.55 - 0.25 * satir]
+    return konum, yalniz
+
+
+def _ag_figure(r):
+    """Grafik 2: En popüler AG_N oyundan birbirine benzeyenler çizgiyle bağlı; mağaza düğmeyle seçilir."""
     fig = go.Figure()
-    alt_baslik = (
-        f"Tür, fiyat, iş modeli, vitrin ve oyun yaşı benzerliğine göre ilk {ONERI_K} öneri "
-        f"(en az {ONERI_MIN_POP} puan/yorumlu adaylar)"
-    )
+    alt_baslik = f"Çizgi = birbirine benzeyen iki oyun (benzerlik en az {_sayi(AG_ESIK, 2)})"
+    basliklar, notlar, iz_platform = [], [], []
 
-    kayitlar = []
     for platform in PLATFORMLAR:
-        olcu = r["platformlar"][platform]["olculer"]
-        for oyun in r["platformlar"][platform]["secmeli"]:
-            kayitlar.append((platform, oyun, olcu))
+        ag = r["platformlar"][platform]["ag"]
+        dugumler = ag["dugumler"]
+        kenarlar = [e for e in ag["kenarlar"] if e["benzerlik"] >= AG_ESIK]
+        konum, yalniz = _ag_yerlesimi(dugumler, kenarlar)
+        gorunur = platform == PLATFORMLAR[0]
 
-    butonlar = []
-    annot_map = []
-    baslik_map = []
-
-    for idx, (platform, oyun, olcu) in enumerate(kayitlar):
-        # En benzer öneri en üstte dursun diye artan sırada çiz
-        oneriler_ters = list(reversed(oyun["oneriler"]))
-        y_adlar = [o["baslik"] for o in oneriler_ters]
-        x_skorlar = [o["benzerlik"] for o in oneriler_ters]
-        ana_renk = PLATFORM_RENK[platform]
-        acik_renk = "#60A5FA" if platform == QUEST else "#FB923C"
-        renkler = [acik_renk] * (len(oneriler_ters) - 1) + [ana_renk]
-
-        custom = []
-        for o in oneriler_ters:
-            ortak_str = ", ".join(o["ortak_turler_tr"]) if o["ortak_turler_tr"] else "Ortak tür yok (fiyat/vitrin yakın)"
-            custom.append([
-                escape(o["baslik"]),
-                _sayi(o["benzerlik"], 3),
-                f"%{_sayi(o['benzerlik'] * 100.0, 1)}",
-                escape(ortak_str),
-                escape(o["fiyat_metin"]),
-                escape(o["ana_tur_tr"]),
-                fmt_sayi(o["populerlik"], 0),
-                platform,
-            ])
-
-        fig.add_trace(go.Bar(
-            orientation="h",
-            y=y_adlar,
-            x=x_skorlar,
-            name=f"{platform} · {oyun['baslik']}",
-            visible=(idx == 0),
-            marker=dict(color=renkler, line=dict(width=0)),
-            text=[_sayi(v, 3) for v in x_skorlar],
-            textposition="outside",
-            textfont=dict(size=12, color="#0F172A"),
+        ex, ey = [], []
+        for e in kenarlar:
+            ex.extend([konum[e["kaynak"], 0], konum[e["hedef"], 0], None])
+            ey.extend([konum[e["kaynak"], 1], konum[e["hedef"], 1], None])
+        fig.add_trace(go.Scatter(
+            x=ex, y=ey, mode="lines", line=dict(color="#94A3B8", width=2),
+            hoverinfo="skip", visible=gorunur, name=f"{platform} bağlantıları",
+        ))
+        fig.add_trace(go.Scatter(
+            x=konum[:, 0], y=konum[:, 1], mode="markers", visible=gorunur, name=platform,
             cliponaxis=False,
-            customdata=custom,
+            marker=dict(
+                size=18, line=dict(width=2, color="white"),
+                color=[NOTR if i in yalniz else PLATFORM_RENK[platform] for i in range(len(dugumler))],
+            ),
+            customdata=[[
+                escape(d["baslik"]),
+                escape(", ".join(d["turler_tr"]) or "Belirtilmemiş"),
+                escape(d["fiyat_metin"]),
+                escape(f"{d['komsular'][0][0]} ({_sayi(d['komsular'][0][1], 2)})"),
+            ] for d in dugumler],
             hovertemplate=(
-                "<b>%{customdata[0]}</b> (%{customdata[7]})<br>"
-                "Benzerlik: <b>%{customdata[1]}</b> (%{customdata[2]})<br>"
-                "Ortak türler: %{customdata[3]}<br>"
-                "Fiyat: %{customdata[4]} · Ana tür: %{customdata[5]}<br>"
-                "Popülerlik: %{customdata[6]} puan/yorum"
-                "<extra></extra>"
+                "<b>%{customdata[0]}</b><br>Türler: %{customdata[1]}<br>Fiyat: %{customdata[2]}<br>"
+                "Bu grupta en benzeri: %{customdata[3]}<extra></extra>"
             ),
         ))
-
-        ilk_oneri = oyun["oneriler"][0]
-        sonuc_baslik = (
-            f"{_kisa_ad(oyun['baslik'], 24)} sevene en yakın öneri: "
-            f"{_kisa_ad(ilk_oneri['baslik'], 26)} ({platform})"
+        iz_platform.extend([platform, platform])
+        basliklar.append(
+            f"{'Meta Quest’in' if platform == QUEST else 'Steam örnekleminin'} en popüler "
+            f"{len(dugumler)} oyunundan hangileri birbirine benziyor?"
         )
-        baslik_map.append(sonuc_baslik)
+        # Adlar açık zeminli not olarak yazılır; altlarından geçen çizgiler okumayı bozmaz
+        adlar = [dict(
+            x=float(x), y=float(y), xref="x", yref="y", yshift=-20, showarrow=False,
+            text=escape(_kisa_ad(d["baslik"], 24)), font=dict(size=12, color="#0F172A"),
+            bgcolor="rgba(255,255,255,0.85)", borderpad=0,
+        ) for d, (x, y) in zip(dugumler, konum)]
+        notlar.append(adlar + ([dict(
+            x=-1.12, y=-1.40, xref="x", yref="y", xanchor="left", yanchor="bottom", showarrow=False,
+            text="<b>Bu grupta yakın benzeri olmayanlar</b>", font=dict(size=12, color="#475569"),
+        )] if yalniz else []))
 
-        turler_metin = ", ".join(oyun["turler_tr"]) if oyun["turler_tr"] else "Belirtilmemiş"
-        ust_bilgi = (
-            f"<b>Seçilen:</b> {escape(oyun['baslik'])} · {escape(oyun['fiyat_metin'])} · "
-            f"Türler: {escape(turler_metin)}"
-        )
-        alt_olcu = (
-            f"{platform} aday havuzu özeti · Önerilerde kapsanan aday payı: <b>%{_sayi(olcu['katalog_kapsami'] * 100, 1)}</b> "
-            f"(rastgele %{_sayi(olcu['rastgele_kapsam'] * 100, 1)}) · "
-            f"Popüler %10 dışı payı: <b>%{_sayi(olcu['kesif_payi'] * 100, 1)}</b> "
-            f"(rastgele %{_sayi(olcu['rastgele_kesif_payi'] * 100, 1)})<br>"
-            f"Aynı yayıncıdan öneri: <b>%{_sayi(olcu['ayni_yayinci_payi'] * 100, 2)}</b> "
-            f"(rastgele %{_sayi(olcu['rastgele_ayni_yayinci_payi'] * 100, 2)}) · "
-            f"Tam eşit benzerlik oranı: <b>%{_sayi(olcu['tam_esitlik_orani'] * 100, 1)}</b>"
-        )
-        annot_map.append([
-            dict(
-                x=0.0, y=1.08, xref="paper", yref="paper",
-                xanchor="left", yanchor="bottom", showarrow=False,
-                text=ust_bilgi,
-                font=dict(size=12, color="#334155"),
-                bgcolor="#F8FAFC", bordercolor="#CBD5E1", borderwidth=1, borderpad=5,
-            ),
-            dict(
-                x=0.0, y=-0.22, xref="paper", yref="paper",
-                xanchor="left", yanchor="top", showarrow=False,
-                align="left",
-                text=alt_olcu,
-                font=dict(size=11.5, color="#475569"),
-            ),
-        ])
-
-    toplam = len(kayitlar)
-    for idx, (platform, oyun, _) in enumerate(kayitlar):
-        etiket = f"{platform} · {_kisa_ad(oyun['baslik'], 26)}"
-        butonlar.append(dict(
-            label=etiket,
-            method="update",
-            args=[
-                {"visible": [j == idx for j in range(toplam)]},
-                {
-                    "title.text": _baslik_metni(baslik_map[idx], alt_baslik),
-                    "annotations": annot_map[idx],
-                },
-            ],
-        ))
-
-    baslik(fig, baslik_map[0], alt_baslik)
-    fig.update_xaxes(
-        title_text="Özellik benzerliği (0 = farklı, 1 = ölçülen özelliklerde aynı)",
-        range=[0.0, 1.14],
-        tickmode="array",
-        tickvals=[0.0, 0.25, 0.5, 0.75, 1.0],
-        ticktext=["0", "0,25", "0,50", "0,75", "1"],
-    )
-    fig.update_yaxes(title_text="", automargin=True)
+    baslik(fig, basliklar[0], alt_baslik)
+    fig.update_xaxes(visible=False, range=[-1.18, 1.18])
+    fig.update_yaxes(visible=False, range=[-2.0, 1.1])
     fig.update_layout(
-        height=560,
-        showlegend=False,
-        margin=dict(l=230, r=42, t=132, b=110),
-        annotations=annot_map[0],
+        height=740, showlegend=False, margin=dict(l=20, r=20, t=140, b=20),
+        annotations=notlar[0],
         updatemenus=[dict(
-            buttons=butonlar,
-            direction="down",
-            showactive=True,
-            x=1.0, xanchor="right",
-            y=1.22, yanchor="top",
-            bgcolor="#F8FAFC", bordercolor="#CBD5E1",
-            font=dict(size=12, color="#0F172A"),
+            type="buttons", direction="right", showactive=True,
+            x=0.0, xanchor="left", y=1.0, yanchor="bottom", pad=dict(t=0, b=0),
+            bgcolor="#F8FAFC", bordercolor="#CBD5E1", font=dict(size=13, color="#0F172A"),
+            buttons=[dict(
+                label=platform, method="update",
+                args=[
+                    {"visible": [p == platform for p in iz_platform]},
+                    {"title.text": _baslik_metni(basliklar[i], alt_baslik), "annotations": notlar[i]},
+                ],
+            ) for i, platform in enumerate(PLATFORMLAR)],
         )],
     )
     return fig
 
 
-def _ag_figure(r):
-    """Grafik 2: Her mağazada en popüler 25 oyun ve en yakın 2 komşusu benzerlik ağı."""
-    fig = make_subplots(
-        rows=1, cols=2, subplot_titles=_panel_basliklari(), horizontal_spacing=0.07,
-    )
-
-    # İki mağazada ortak tutarlı tür renk haritası
-    tum_turler = Counter()
-    for platform in PLATFORMLAR:
-        for d in r["platformlar"][platform]["ag"]["dugumler"]:
-            tum_turler[d["ana_tur_tr"]] += 1
-    sirali_turler = [tur for tur, _ in tum_turler.most_common()]
-    tur_renk = {
-        tur: _TUR_PALETI[i % len(_TUR_PALETI)]
-        for i, tur in enumerate(sirali_turler)
-    }
-
-    gorulen_legend = set()
-
-    for col_i, platform in enumerate(PLATFORMLAR, 1):
-        ag = r["platformlar"][platform]["ag"]
-        dugumler = ag["dugumler"]
-        kenarlar = ag["kenarlar"]
-
-        # 1. Kenarlar (düğümlerin altında)
-        ex, ey = [], []
-        for e in kenarlar:
-            u = dugumler[e["kaynak"]]
-            v = dugumler[e["hedef"]]
-            ex.extend([u["x"], v["x"], None])
-            ey.extend([u["y"], v["y"], None])
-        fig.add_trace(
-            go.Scatter(
-                x=ex, y=ey,
-                mode="lines",
-                line=dict(color="rgba(148, 163, 184, 0.50)", width=1.4),
-                hoverinfo="skip",
-                showlegend=False,
-                name=f"{platform} bağlantıları",
-            ),
-            row=1, col=col_i,
-        )
-
-        # 2. Düğümler (ana türe göre gruplu -> ortak okunur lejant)
-        pop_log = np.array([np.log1p(d["populerlik"]) for d in dugumler], dtype=float)
-        p_min, p_max = float(pop_log.min()), float(pop_log.max())
-        boyutlar = (
-            12.0 + 18.0 * (pop_log - p_min) / (p_max - p_min)
-            if p_max > p_min else np.full(len(dugumler), 18.0)
-        )
-
-        panel_turleri = [t for t in sirali_turler if any(d["ana_tur_tr"] == t for d in dugumler)]
-        for tur in panel_turleri:
-            indeksler = [i for i, d in enumerate(dugumler) if d["ana_tur_tr"] == tur]
-            sub_d = [dugumler[i] for i in indeksler]
-            sub_b = [float(boyutlar[i]) for i in indeksler]
-            etiketler = [
-                _kisa_ad(d["baslik"], 16) if d["sira"] <= 8 else ""
-                for d in sub_d
-            ]
-            custom = []
-            for d in sub_d:
-                komsu_str = ", ".join(f"{ad} ({_sayi(s, 3)})" for ad, s in d["komsular"])
-                ilk_ad, ilk_s = d["ilk_oneri"]
-                custom.append([
-                    escape(d["baslik"]),
-                    platform,
-                    escape(d["ana_tur_tr"]),
-                    escape(d["fiyat_metin"]),
-                    fmt_sayi(d["populerlik"], 0),
-                    escape(komsu_str),
-                    escape(f"{ilk_ad} ({_sayi(ilk_s, 3)})"),
-                ])
-            goster_lejant = tur not in gorulen_legend
-            gorulen_legend.add(tur)
-
-            fig.add_trace(
-                go.Scatter(
-                    x=[d["x"] for d in sub_d],
-                    y=[d["y"] for d in sub_d],
-                    mode="markers+text",
-                    name=tur,
-                    legendgroup=tur,
-                    showlegend=goster_lejant,
-                    text=etiketler,
-                    textposition="top center",
-                    textfont=dict(size=10.5, color="#0F172A"),
-                    marker=dict(
-                        size=sub_b,
-                        color=tur_renk[tur],
-                        opacity=0.88,
-                        line=dict(width=1.4, color="white"),
-                    ),
-                    customdata=custom,
-                    hovertemplate=(
-                        "<b>%{customdata[0]}</b> (%{customdata[1]})<br>"
-                        "Ana tür: %{customdata[2]} · Fiyat: %{customdata[3]}<br>"
-                        "Popülerlik: %{customdata[4]} puan/yorum<br>"
-                        "Ağdaki en yakın 2 komşu: %{customdata[5]}<br>"
-                        "Katalogdaki 1. öneri: %{customdata[6]}"
-                        "<extra></extra>"
-                    ),
-                ),
-                row=1, col=col_i,
-            )
-
-        fig.update_xaxes(
-            title_text="Benzerlik konumu (1. eksen)",
-            range=[-1.28, 1.28],
-            showticklabels=False,
-            showgrid=False,
-            zeroline=False,
-            row=1, col=col_i,
-        )
-        fig.update_yaxes(
-            title_text="Benzerlik konumu (2. eksen)" if col_i == 1 else "",
-            range=[-1.28, 1.32],
-            showticklabels=False,
-            showgrid=False,
-            zeroline=False,
-            row=1, col=col_i,
-        )
-
-    mq_ag = r["platformlar"][QUEST]["ag"]
-    sv_ag = r["platformlar"][STEAM]["ag"]
-    mq_kenar = _sayi(mq_ag["ayni_tur_kenar_payi"] * 100.0, 0)
-    mq_bek = _sayi(mq_ag["beklenen_ayni_tur_payi"] * 100.0, 0)
-    sv_kenar = _sayi(sv_ag["ayni_tur_kenar_payi"] * 100.0, 0)
-    sv_bek = _sayi(sv_ag["beklenen_ayni_tur_payi"] * 100.0, 0)
-    sonuc_baslik = (
-        f"Bu {AG_N} oyunluk grupta aynı ana tür bağlantıları Quest’te %{mq_kenar} "
-        f"(beklenen %{mq_bek}), Steam’de %{sv_kenar} (beklenen %{sv_bek})"
-    )
-    alt_baslik = (
-        f"Her mağazanın en popüler {AG_N} oyunu ve en yakın {AG_KOMSU_K} komşusu · "
-        "Düğüm boyutu popülerliği, renk ana türü gösterir"
-    )
-    baslik(fig, sonuc_baslik, alt_baslik)
-    fig.update_layout(
-        height=580,
-        margin=dict(l=46, r=28, t=106, b=96),
-        legend=dict(
-            orientation="h",
-            yanchor="top",
-            y=-0.12,
-            xanchor="left",
-            x=0.0,
-            font=dict(size=11.5),
-            title=dict(text="Ana tür: ", font=dict(size=12, color="#334155")),
-        ),
-    )
-    return fig
-
-
 def _degerlendirme_figure(r):
-    """Grafik 3: İki mağazada üç yöntem × üç değerlendirme ölçüsü gruplu çubuk karşılaştırması."""
-    olcu_tanimlari = (
-        ("ayni_yayinci_payi", "Aynı yayıncı payı (%)", 2),
-        ("ayni_ana_tur_payi", "Aynı ana tür payı (%)", 1),
-        ("kesif_payi", "Popüler %10 dışı payı (%)", 1),
+    """Grafik 1: Modelin önerileri rastgele seçimle iki basit sayımda karşılaştırılır."""
+    paneller = (
+        ("ayni_ana_tur_payi", f"{ONERI_K} önerinin kaçı aynı ana türde?", ONERI_K),
+        ("ayni_yayinci_payi", "1.000 önerinin kaçı aynı yayıncıdan?", 1000),
     )
-    yontemler = (
-        ("bu_model", "Bu model", VURGU),
-        ("yalniz_tur", "Yalnız tür benzerliği (basit temel)", "#475569"),
-        ("rastgele", "Rastgele", NOTR),
-    )
-
+    yontemler = (("bu_model", "Modelin önerisi", VURGU), ("rastgele", "Rastgele seçim", NOTR))
     fig = make_subplots(
-        rows=1,
-        cols=3,
-        subplot_titles=[f"<b>{bas}</b>" for _, bas, _ in olcu_tanimlari],
-        horizontal_spacing=0.09,
+        rows=1, cols=2, horizontal_spacing=0.1,
+        subplot_titles=[f"<b>{ad}</b>" for _, ad, _ in paneller],
     )
-
-    yayinci_max = 0.0
-    for col_i, (anahtar, olcu_adi, basamak) in enumerate(olcu_tanimlari, 1):
-        for y_kod, y_ad, renk in yontemler:
-            y_degerler = [
-                r["platformlar"][p]["yontem_kiyas"][y_kod][anahtar] * 100.0
-                for p in PLATFORMLAR
-            ]
-            if col_i == 1:
-                yayinci_max = max(yayinci_max, *y_degerler)
-            metinler = [f"%{_sayi(v, basamak)}" for v in y_degerler]
-            custom = [
-                [p, y_ad, olcu_adi, metin]
-                for p, metin in zip(PLATFORMLAR, metinler)
-            ]
-            fig.add_trace(
-                go.Bar(
-                    x=list(PLATFORMLAR),
-                    y=y_degerler,
-                    name=y_ad,
-                    legendgroup=y_kod,
-                    showlegend=(col_i == 1),
-                    marker=dict(color=renk, line=dict(width=0)),
-                    text=metinler,
-                    textposition="outside",
-                    textfont=dict(size=11, color="#0F172A"),
-                    cliponaxis=False,
-                    customdata=custom,
-                    hovertemplate=(
-                        "<b>%{customdata[0]}</b> · %{customdata[1]}<br>"
-                        "%{customdata[2]}: <b>%{customdata[3]}</b>"
-                        "<extra></extra>"
-                    ),
-                ),
-                row=1, col=col_i,
-            )
-
-        fig.update_xaxes(title_text="", row=1, col=col_i)
-        if col_i == 1:
-            ust = max(yayinci_max * 1.32, 1.0)
-            fig.update_yaxes(
-                title_text="Oran (%)",
-                range=[0.0, ust],
-                ticksuffix="%",
-                row=1, col=col_i,
-            )
-        else:
-            fig.update_yaxes(
-                title_text="",
-                range=[0.0, 114.0],
-                tickmode="array",
-                tickvals=[0, 25, 50, 75, 100],
-                ticktext=["%0", "%25", "%50", "%75", "%100"],
-                row=1, col=col_i,
-            )
-
-    mq_o = r["platformlar"][QUEST]["olculer"]
-    sv_o = r["platformlar"][STEAM]["olculer"]
-    yay_ustun = (
-        mq_o["ayni_yayinci_payi"] > mq_o["temel_ayni_yayinci_payi"]
-        and sv_o["ayni_yayinci_payi"] > sv_o["temel_ayni_yayinci_payi"]
+    for col, (anahtar, _, carpan) in enumerate(paneller, 1):
+        en_buyuk = 0.0
+        for kod, ad, renk in yontemler:
+            degerler = [r["platformlar"][p]["yontem_kiyas"][kod][anahtar] * carpan for p in PLATFORMLAR]
+            en_buyuk = max(en_buyuk, *degerler)
+            metinler = [_sayi(v, 1) if v < 10 else _sayi(v, 0) for v in degerler]
+            fig.add_trace(go.Bar(
+                x=list(PLATFORMLAR), y=degerler, name=ad, legendgroup=kod, showlegend=col == 1,
+                marker=dict(color=renk, line=dict(width=0)),
+                text=[f"<b>{m}</b>" for m in metinler], textposition="outside",
+                textfont=dict(size=15, color="#0F172A"), cliponaxis=False,
+                hovertemplate=f"%{{x}} · {ad}: %{{text}}<extra></extra>",
+            ), row=1, col=col)
+        fig.update_yaxes(
+            visible=False, range=[0, ONERI_K * 1.08 if col == 1 else en_buyuk * 1.2], row=1, col=col,
+        )
+    fig.update_xaxes(showgrid=False)
+    iyi = all(
+        r["platformlar"][p]["yontem_kiyas"]["bu_model"][a] > r["platformlar"][p]["yontem_kiyas"]["rastgele"][a]
+        for p in PLATFORMLAR for a, _, _ in paneller
     )
-    kesif_yakin = (
-        abs(mq_o["kesif_payi"] - mq_o["rastgele_kesif_payi"]) < 0.03
-        and abs(sv_o["kesif_payi"] - sv_o["rastgele_kesif_payi"]) < 0.03
+    baslik(
+        fig,
+        "Model, rastgele seçimden çok daha benzer oyunlar öneriyor" if iyi
+        else "Modelin önerileri rastgele seçimle karşılaştırılıyor",
+        f"Her oyun için ilk {ONERI_K} öneri · en az {ONERI_MIN_POP} puan/yorumlu oyunlar",
     )
-    if yay_ustun and kesif_yakin:
-        sonuc_baslik = "Aynı yayıncı payında bu model iki temelin önünde; popüler dışı pay rastgeleyle benzer"
-    elif yay_ustun:
-        sonuc_baslik = "Aynı yayıncı payında bu model iki temelin önünde; diğer ölçüler yöntemlere göre değişiyor"
-    else:
-        sonuc_baslik = "Üç öneri yönteminin iki mağazada dolaylı değerlendirme ölçülerine göre karşılaştırması"
-
-    alt_baslik = (
-        f"Her mağazada en az {ONERI_MIN_POP} puan/yorumlu aday havuzu · "
-        f"İlk {ONERI_K} öneri için üç yöntem karşılaştırması (ilk panelin ekseni küçük oranlara ölçeklidir)"
-    )
-    baslik(fig, sonuc_baslik, alt_baslik)
     fig.update_layout(
-        barmode="group",
-        bargap=0.26,
-        bargroupgap=0.08,
-        height=540,
-        margin=dict(l=58, r=28, t=108, b=88),
-        legend=dict(
-            orientation="h",
-            yanchor="top",
-            y=-0.13,
-            xanchor="left",
-            x=0.0,
-            font=dict(size=12),
-            title=dict(text="Yöntem: ", font=dict(size=12, color="#334155")),
-        ),
+        barmode="group", bargap=0.35, bargroupgap=0.08, height=460,
+        margin=dict(l=30, r=30, t=118, b=76),
+        legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0.0, font=dict(size=13)),
     )
     return fig
 
 
 def oneri_figures(mq, sv, r):
-    """[secmeli_fig, ag_fig, degerlendirme_fig] figür listesini döndürür."""
-    return [_secmeli_figure(r), _ag_figure(r), _degerlendirme_figure(r)]
-
-
-def _yayinci_yon_ifadesi(mq_o, sv_o):
-    q_ustun = mq_o["ayni_yayinci_payi"] > mq_o["rastgele_ayni_yayinci_payi"]
-    s_ustun = sv_o["ayni_yayinci_payi"] > sv_o["rastgele_ayni_yayinci_payi"]
-    if q_ustun and s_ustun:
-        return "rastgele seçimden daha sık çıkıyor", "sınırlı ama olumlu bir işaret"
-    if q_ustun or s_ustun:
-        return "yalnız bir mağazada rastgele seçimden daha sık çıkıyor", "mağazaya göre değişen sınırlı bir işaret"
-    return "rastgele seçimden daha sık çıkmıyor", "yayıncı açısından ayrışma görülmüyor"
-
-
-def _kesif_kiyas_ifadesi(mq_o, sv_o):
-    q_fark = mq_o["kesif_payi"] - mq_o["rastgele_kesif_payi"]
-    s_fark = sv_o["kesif_payi"] - sv_o["rastgele_kesif_payi"]
-    if abs(q_fark) < 0.03 and abs(s_fark) < 0.03:
-        return "rastgele seçimle benzer"
-    if q_fark >= 0.03 and s_fark >= 0.03:
-        return "rastgele seçimden yüksek"
-    if q_fark <= -0.03 and s_fark <= -0.03:
-        return "rastgele seçimden düşük"
-    return "mağazaya göre rastgele seçimden farklılaşıyor"
-
-
-def _ag_yani(q_goz, q_bek, s_goz, s_bek):
-    q_fark = q_goz - q_bek
-    s_fark = s_goz - s_bek
-    if q_fark > 0.05 and s_fark > 0.05:
-        if q_fark - s_fark >= 0.10:
-            return (
-                f"Bu {AG_N} oyunluk grupta iki mağazada da aynı tür bağlantıları tür bileşiminden "
-                "beklenen düzeyin üzerinde; fark Meta Quest’te Steam’e göre daha belirgin."
-            )
-        if s_fark - q_fark >= 0.10:
-            return (
-                f"Bu {AG_N} oyunluk grupta iki mağazada da aynı tür bağlantıları tür bileşiminden "
-                "beklenen düzeyin üzerinde; fark Steam’de Meta Quest’e göre daha belirgin."
-            )
-        return (
-            f"Bu {AG_N} oyunluk grupta iki mağazada da aynı tür bağlantıları tür bileşiminden "
-            "beklenen düzeyin benzer ölçüde üzerinde kalıyor."
-        )
-    return (
-        f"Bu {AG_N} oyunluk grupta aynı tür bağlantıları büyük ölçüde gruptaki tür bileşimine yakın; "
-        "tür dışındaki mağaza özellikleri de komşulukları etkiliyor."
-    )
-
-
-def _degerlendirme_yani(mq_o, sv_o):
-    q_yay_ustun = mq_o["ayni_yayinci_payi"] > mq_o["temel_ayni_yayinci_payi"]
-    s_yay_ustun = sv_o["ayni_yayinci_payi"] > sv_o["temel_ayni_yayinci_payi"]
-    kapsam_genis = (
-        mq_o["katalog_kapsami"] > mq_o["temel_kapsam"] + 0.05
-        and sv_o["katalog_kapsami"] > sv_o["temel_kapsam"] + 0.05
-    )
-    kesif_benzer = (
-        abs(mq_o["kesif_payi"] - mq_o["rastgele_kesif_payi"]) < 0.03
-        and abs(sv_o["kesif_payi"] - sv_o["rastgele_kesif_payi"]) < 0.03
-    )
-    if q_yay_ustun and s_yay_ustun:
-        ilk = (
-            "Türün yanına fiyat, vitrin ve oyun yaşını eklemek aynı yayıncının oyunlarını yalnız türe "
-            "bakmaktan daha sık yakalıyor"
-        )
-        if kapsam_genis:
-            ilk += " ve çok daha geniş bir aday havuzunu önerilere açıyor"
-    else:
-        ilk = "Ek mağaza özellikleri yalnız tür temeline kıyasla aynı yayıncı payında belirgin artış sağlamıyor"
-
-    if kesif_benzer:
-        ikinci = (
-            "ancak popüler dışı öneri payı rastgele seçimden ayrışmıyor ve öneri kalitesi gerçek "
-            "oyuncu verisiyle sınanmadı."
-        )
-    else:
-        ikinci = (
-            "popüler dışı öneri payı yöntemlere göre değişiyor; yine de gerçek oyuncu verisiyle "
-            "doğrulanması gerekir."
-        )
-    return f"{ilk}; {ikinci}"
+    """[degerlendirme_fig, ag_fig] figür listesini döndürür."""
+    return [_degerlendirme_figure(r), _ag_figure(r)]
 
 
 def oneri_text(r):
-    """Üç grafik için [(mesaj, okuma, dikkat), ...] listesini döndürür."""
-    mq_r = r["platformlar"][QUEST]
-    sv_r = r["platformlar"][STEAM]
-    mq_o = mq_r["olculer"]
-    sv_o = sv_r["olculer"]
+    """İki grafik için [(mesaj, okuma, dikkat), ...] listesini döndürür; ilk mesaj özet kartında da kullanılır."""
+    mq_r, sv_r = (r["platformlar"][p] for p in PLATFORMLAR)
+    mq_o, sv_o = mq_r["olculer"], sv_r["olculer"]
 
-    mq_ilk = mq_r["secmeli"][0]
-    sv_ilk = sv_r["secmeli"][0]
-    mq_uc = ", ".join(o["baslik"] for o in mq_ilk["oneriler"][:3])
-    sv_uc = ", ".join(o["baslik"] for o in sv_ilk["oneriler"][:3])
+    def kac(olcu, anahtar):
+        return _sayi(olcu[anahtar] * ONERI_K, 1)
 
-    mq_yay = _sayi(mq_o["ayni_yayinci_payi"] * 100.0, 2)
-    mq_ryay = _sayi(mq_o["rastgele_ayni_yayinci_payi"] * 100.0, 2)
-    sv_yay = _sayi(sv_o["ayni_yayinci_payi"] * 100.0, 2)
-    sv_ryay = _sayi(sv_o["rastgele_ayni_yayinci_payi"] * 100.0, 2)
-    mq_kes = _sayi(mq_o["kesif_payi"] * 100.0, 1)
-    mq_rkes = _sayi(mq_o["rastgele_kesif_payi"] * 100.0, 1)
-    sv_kes = _sayi(sv_o["kesif_payi"] * 100.0, 1)
-    sv_rkes = _sayi(sv_o["rastgele_kesif_payi"] * 100.0, 1)
-
-    yay_yon, _ = _yayinci_yon_ifadesi(mq_o, sv_o)
-
+    ornek = mq_r["secmeli"][0]
+    ornek_uc = ", ".join(o["baslik"] for o in ornek["oneriler"][:3])
     mesaj1 = (
-        f"Meta Quest’in en popüler oyunu “{mq_ilk['baslik']}” için ilk üç öneri: {mq_uc}; "
-        f"Steam’de “{sv_ilk['baslik']}” için: {sv_uc}. "
-        f"Aynı yayıncının oyunları önerilerde {yay_yon} "
-        f"(Meta Quest’te <b>%{mq_yay}</b>{_tr_karsi(mq_yay)} karşı %{mq_ryay}, "
-        f"Steam’de <b>%{sv_yay}</b>{_tr_karsi(sv_yay)} karşı %{sv_ryay}). "
-        "<b>Yani:</b> Benzer oyunları taramak için pratik bir başlangıç listesi verir, ancak öneriler "
-        "oyuncu verisiyle sınanmadığından karar verirken oyuncu yorumlarına da bakın."
+        f"Modelin önerdiği her {ONERI_K} oyundan ortalama <b>{kac(mq_o, 'ayni_ana_tur_payi')}</b> tanesi Meta Quest’te, "
+        f"<b>{kac(sv_o, 'ayni_ana_tur_payi')}</b> tanesi Steam’de seçilen oyunla aynı ana türde; rastgele seçimde bu sayı "
+        f"{kac(mq_o, 'rastgele_ayni_ana_tur_payi')} ve {kac(sv_o, 'rastgele_ayni_ana_tur_payi')}. "
+        f"Örneğin “{ornek['baslik']}” sevene ilk üç öneri: {ornek_uc}. "
+        "<b>Yani:</b> Sevdiğiniz bir oyuna benzer oyunları bulmak için iyi bir başlangıç listesi verir."
     )
-    mq_kap = _sayi(mq_o["katalog_kapsami"] * 100.0, 0)
-    sv_kap = _sayi(sv_o["katalog_kapsami"] * 100.0, 0)
     okuma1 = (
-        "Menüden oyun seçin; çubuklar en benzer 5 oyunu sıralar. "
-        f"En az {ONERI_MIN_POP} puan/yorum alan aday oyunların Meta Quest’te %{mq_kap}{_tr_iyelik(mq_kap)}, "
-        f"Steam’de %{sv_kap}{_tr_iyelik(sv_kap)} en az bir listede öneri olarak çıkar."
+        "Renkli çubuk modelin önerilerini, gri çubuk rastgele seçilen oyunları gösterir; aradaki fark modelin katkısıdır. "
+        "Yayıncı adı modele verilmedi; bu yüzden sağdaki karşılaştırma, modelin görmediği bir bilgiyle yapılan bir kontroldür."
     )
     dikkat1 = (
-        f"Öneriler yalnız ölçülen mağaza özelliklerinin benzerliğine dayanır, gerçek oyuncu davranışı verisi "
-        f"yoktur ve aday havuzu en az {ONERI_MIN_POP} puan ya da yorum alan oyunlarla sınırlıdır; {STEAM_NOTU}"
+        "Tür bilgisi modelin içinde olduğu için soldaki fark beklenen bir sonuçtur. Yalnız türe bakan basit bir yöntem "
+        f"aynı ana türü daha sık tutturur ({ONERI_K} öneride {kac(mq_o, 'temel_ayni_ana_tur_payi')} ve "
+        f"{kac(sv_o, 'temel_ayni_ana_tur_payi')}), aynı yayıncıyı ise daha seyrek bulur "
+        f"(1.000 öneride {_sayi(mq_o['temel_ayni_yayinci_payi'] * 1000, 0)} ve "
+        f"{_sayi(sv_o['temel_ayni_yayinci_payi'] * 1000, 0)}). "
+        f"Oyuncuların önerileri beğenip beğenmediği ölçülmedi; {STEAM_NOTU}"
     )
 
-    mq_ag = mq_r["ag"]
-    sv_ag = sv_r["ag"]
-    mq_goz = _sayi(mq_ag["ayni_tur_kenar_payi"] * 100.0, 0)
-    mq_bek = _sayi(mq_ag["beklenen_ayni_tur_payi"] * 100.0, 0)
-    sv_goz = _sayi(sv_ag["ayni_tur_kenar_payi"] * 100.0, 0)
-    sv_bek = _sayi(sv_ag["beklenen_ayni_tur_payi"] * 100.0, 0)
+    parcalar = []
+    for platform, pr in ((QUEST, mq_r), (STEAM, sv_r)):
+        ag = pr["ag"]
+        guclu = max(ag["kenarlar"], key=lambda e: e["benzerlik"])
+        bagli = {u for e in ag["kenarlar"] if e["benzerlik"] >= AG_ESIK for u in (e["kaynak"], e["hedef"])}
+        yalniz = [d["baslik"] for i, d in enumerate(ag["dugumler"]) if i not in bagli]
+        parca = f"{_yer(platform)} en benzer ikili <b>{guclu['kaynak_ad']}</b> ve <b>{guclu['hedef_ad']}</b>"
+        if yalniz:
+            parca += f"; {len(yalniz)} oyunun yakın benzeri yok (örneğin {yalniz[0]})"
+        parcalar.append(parca + ".")
     mesaj2 = (
-        f"Bu <b>{AG_N}</b> oyunluk grupta en yakın {AG_KOMSU_K} komşuya çizilen bağlantılardan aynı ana türde "
-        f"kalanların payı Meta Quest’te <b>%{mq_goz}</b> (tür bileşimine göre beklenen %{mq_bek}; "
-        f"en sık tür: {mq_ag['baskin_tur_tr']}, <b>{mq_ag['baskin_tur_sayi']}</b> oyun), "
-        f"Steam’de <b>%{sv_goz}</b> (beklenen %{sv_bek}; "
-        f"en sık tür: {sv_ag['baskin_tur_tr']}, <b>{sv_ag['baskin_tur_sayi']}</b> oyun). "
-        f"<b>Yani:</b> {_ag_yani(mq_ag['ayni_tur_kenar_payi'], mq_ag['beklenen_ayni_tur_payi'], sv_ag['ayni_tur_kenar_payi'], sv_ag['beklenen_ayni_tur_payi'])}"
+        " ".join(parcalar)
+        + " <b>Yani:</b> Bağlı oyunlar mağaza sayfasında birbirine yakın duran rakipler, gri oyunlar ise bu grupta kendine özgü kalanlardır."
     )
     okuma2 = (
-        "Birbirine yakın düğümler içerik olarak daha benzer oyunları (iki boyutlu konumlandırma), "
-        "düğüm boyutu popülerliği ve renk ana türü gösterir. "
-        "Çizgiler her oyunu bu gruptaki en yakın iki komşusuna bağlar."
+        "Her nokta bir oyun. Aralarında çizgi olan oyunlar tür, fiyat ve mağaza sayfası bakımından birbirine benzer. "
+        "Mağazayı üstteki düğmelerle değiştirin."
     )
     dikkat2 = (
-        f"Ağ yalnız bu {AG_N} popüler oyunu ve tür ağırlıklı özellik benzerliğini gösterir, "
-        f"oyuncu geçişi veya birlikte oynanma verisi yoktur; {STEAM_NOTU}"
+        f"Her oyun yalnız bu {AG_N} oyun içindeki en yakın {AG_KOMSU_K} oyunla karşılaştırılır; gri bir oyunun mağazanın "
+        f"geri kalanında benzeri olabilir. Benzerlik sınırını ({_sayi(AG_ESIK, 2)}) biz belirledik; {STEAM_NOTU}"
     )
-
-    mq_yay_t = _sayi(mq_o["temel_ayni_yayinci_payi"] * 100.0, 2)
-    sv_yay_t = _sayi(sv_o["temel_ayni_yayinci_payi"] * 100.0, 2)
-    mq_kes_t = _sayi(mq_o["temel_kesif_payi"] * 100.0, 1)
-    sv_kes_t = _sayi(sv_o["temel_kesif_payi"] * 100.0, 1)
-
-
-    mesaj3 = (
-        f"Aynı yayıncıdan öneri payı bu modelde Meta Quest’te <b>%{mq_yay}</b>, Steam’de <b>%{sv_yay}</b>; "
-        f"yalnız tür temelinde %{mq_yay_t} ve %{sv_yay_t}, rastgele seçimde %{mq_ryay} ve %{sv_ryay}. "
-        f"En popüler %10 dışından öneri payı (model / yalnız tür / rastgele) Meta Quest’te "
-        f"%{mq_kes} / %{mq_kes_t} / %{mq_rkes}, Steam’de %{sv_kes} / %{sv_kes_t} / %{sv_rkes}. "
-        f"<b>Yani:</b> {_degerlendirme_yani(mq_o, sv_o)}"
-    )
-    okuma3 = (
-        "Her panel bir ölçüde üç yöntemi iki mağazada yan yana gösterir; "
-        "ilk panelin dikey ekseni küçük oranları göstermek için daha dardır. "
-        "Yalnız tür temeli sadece tür listesini kullanır."
-    )
-    dikkat3 = (
-        f"Üç ölçü de gerçek oyuncu davranışı verisi olmadan kullanılan dolaylı göstergelerdir, "
-        f"tıklama veya oynama başarısını kanıtlamaz; {STEAM_NOTU}"
-    )
-
-    return [(mesaj1, okuma1, dikkat1), (mesaj2, okuma2, dikkat2), (mesaj3, okuma3, dikkat3)]
+    return [(mesaj1, okuma1, dikkat1), (mesaj2, okuma2, dikkat2)]
 
 
 def _arama_verisi(r):

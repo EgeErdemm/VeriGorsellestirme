@@ -15,7 +15,7 @@ from vr_style import ETIKET, NOTR, PLATFORM_RENK, VURGU, baslik, log_ticks, tr_t
 
 QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
-STEAM_NOTU = "Meta Quest verisi mağazanın neredeyse tamamını, Steam örneklemi ise aramada öne çıkan oyunların bir bölümünü kapsar."
+STEAM_NOTU = "Meta Quest verisi en az 7 puan almış oyunları, Steam örneklemi ise aramada öne çıkan oyunların bir bölümünü kapsar."
 KALITE_ADI = {QUEST: "Yıldız puanı (1–5)", STEAM: "Olumlu yorum oranı (%)"}
 ILGI_ADI = {QUEST: "Puan sayısı", STEAM: "Yorum sayısı"}
 Q3_GRUPLAR = ("ucretsiz_tumu", "ucretsiz_ilk10", "ucretli_tumu", "ucretli_ilk10")
