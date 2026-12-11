@@ -3,9 +3,10 @@
 Etkenler: liste fiyatı, yayıncı büyüklüğü, çıkış yılı ve oyunun bütün türleri.
 
 İşlevler:
-- fiyat_ilgi_compute(mq, sv) -> çapraz doğrulama, etken katkıları, etki eğrileri ve tahmin ızgarası
-- fiyat_ilgi_figures(mq, sv, r) -> [katki_fig, etki_fig]
-- fiyat_ilgi_text(r) -> [(mesaj, okuma, dikkat), (mesaj, okuma, dikkat)]
+- fiyat_ilgi_compute(mq, sv) -> çapraz doğrulama, etken katkıları, etki eğrileri, tahmin ızgarası,
+  pazar bölünmesi (toplam vs oyun başına ilgi), tür×fiyat toplam ilgisi ve yapım ölçeği göstergeleri
+- fiyat_ilgi_figures(mq, sv, r) -> [katki_fig, etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig]
+- fiyat_ilgi_text(r) -> altı grafik için (mesaj, okuma, dikkat) üçlüleri
 - fiyat_ilgi_hesaplayici_html(r) -> dört seçimle beklenen ilgiyi gösteren tahmin aracı (HTML)
 
 Meta Quest ve Steam ayrı ayrı modellenir. Satış adedi bulunmadığından hedef, satışın dolaylı
@@ -36,7 +37,11 @@ QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
 ETKENLER = {"fiyat": "Fiyat", "yayinci": "Yayıncı büyüklüğü", "yil": "Çıkış yılı", "tur": "Tür"}
 FIYATLAR = (5, 10, 15, 20, 25, 30)
+FIYAT_KATMAN_UCRETLI = ("<$10", "$10–20", "$20+")
+FIYAT_KATMAN_TUMU = ("Ücretsiz", "<$10", "$10–20", "$20+")
 YAYINCI_GRUPLARI = ("1", "2–3", "4–9", "10+")
+_KATMAN_RENK = {"<$10": "#94A3B8", "$10–20": "#3B82F6", "$20+": "#1E3A8A"}
+_KATMAN_RENK_STEAM = {"<$10": "#CBD5E1", "$10–20": "#FB923C", "$20+": "#9A3412"}
 _ILK_YIL = {QUEST: 2019, STEAM: 2014}  # Steam'de 2014 öncesi az oyun var; tek grupta toplanır
 _MIN_TUR_OYUN = 30
 _TUM_TURLER = "Tüm türler"
@@ -99,6 +104,104 @@ def _katkilar(bloklar, y, bolmeler):
         for a in adlar
     }
     return r2, katki
+
+
+def _pazar_ve_nedenler(veri, platform):
+    """Fiyat-ilgi paradoksu: oyun sayısına bağlı ilgi bölünmesi, tür×fiyat toplam ilgisi ve yapım ölçeği."""
+    temel = veri["fiyat"].notna() & veri["aylik_populerlik"].notna() & veri["cikis_yili"].notna() & veri["turler"].str.len().gt(0)
+    tumu = veri.loc[temel].copy()
+    ucretli = tumu.loc[tumu["fiyat"].gt(0)].copy()
+
+    def _katman_ozeti(df, katmanlar):
+        top_oyun = len(df)
+        top_ilgi = float(df["aylik_populerlik"].sum()) or 1.0
+        satirlar = []
+        for k in katmanlar:
+            alt = df.loc[df["fiyat_katmani"].astype(str).eq(k)]
+            oyun = int(len(alt))
+            toplam = float(alt["aylik_populerlik"].sum())
+            medyan = float(alt["aylik_populerlik"].median()) if oyun else 0.0
+            satirlar.append(dict(
+                katman=k,
+                oyun=oyun,
+                oyun_payi=100.0 * oyun / top_oyun if top_oyun else 0.0,
+                toplam_ilgi=toplam,
+                ilgi_payi=100.0 * toplam / top_ilgi,
+                medyan_ilgi=medyan,
+            ))
+        return satirlar
+
+    pazar = dict(
+        ucretli=_katman_ozeti(ucretli, FIYAT_KATMAN_UCRETLI),
+        tumu=_katman_ozeti(tumu, FIYAT_KATMAN_TUMU),
+    )
+
+    # Oyun sayısından bağımsız tür × fiyat toplam aylık ilgisi.
+    # Çok türlü oyunlar çift sayılmasın diye oyunun aylık ilgisi türleri arasında eşit bölünür.
+    ucretli["tur_sayisi"] = ucretli["turler"].str.len().clip(lower=1)
+    ucretli["tur_tr"] = ucretli["turler"].map(lambda lst: [tr_tur(t) for t in lst])
+    ex = ucretli.explode("tur_tr")
+    ex["pay_ilgi"] = ex["aylik_populerlik"] / ex["tur_sayisi"]
+    tur_oyun_sayisi = ex.groupby("tur_tr").size()
+    yeterli_turler = tur_oyun_sayisi[tur_oyun_sayisi >= _MIN_TUR_OYUN].index
+    en_cok_turler = (
+        ex.loc[ex["tur_tr"].isin(yeterli_turler)]
+        .groupby("tur_tr")["pay_ilgi"].sum().nlargest(8).index.tolist()
+    )
+    top_ucretli_ilgi = float(ucretli["aylik_populerlik"].sum()) or 1.0
+
+    toplam_mat, pay_mat, medyan_mat, oyun_mat = [], [], [], []
+    for tur_ad in en_cok_turler:
+        sat_t, sat_p, sat_m, sat_o = [], [], [], []
+        tur_alt = ex.loc[ex["tur_tr"].eq(tur_ad)]
+        for k in FIYAT_KATMAN_UCRETLI:
+            hucre = tur_alt.loc[tur_alt["fiyat_katmani"].astype(str).eq(k)]
+            t_val = float(hucre["pay_ilgi"].sum())
+            sat_t.append(round(t_val, 1))
+            sat_p.append(round(100.0 * t_val / top_ucretli_ilgi, 1))
+            sat_m.append(round(float(hucre["aylik_populerlik"].median()), 1) if len(hucre) else 0.0)
+            sat_o.append(int(len(hucre)))
+        toplam_mat.append(sat_t)
+        pay_mat.append(sat_p)
+        medyan_mat.append(sat_m)
+        oyun_mat.append(sat_o)
+
+    tur_fiyat = dict(
+        turler=en_cok_turler,
+        katmanlar=list(FIYAT_KATMAN_UCRETLI),
+        toplam=toplam_mat,
+        toplam_pay=pay_mat,
+        medyan=medyan_mat,
+        oyun=oyun_mat,
+    )
+
+    # Fiyatın yapım ölçeği ve görünürlükle ilişkisi (% oranları, 0–100 ölçeğinde)
+    if platform == QUEST:
+        gostergeler = [
+            ("Büyük yapım (≥2 GB)", lambda d: float(d["Installed_Size_GB"].ge(2.0).mean() * 100)),
+            ("Uygulama içi satın alma", lambda d: float(d["Has_IAP"].astype("boolean").fillna(False).mean() * 100)),
+            ("Horizon+ vitrini", lambda d: float(d["In_Horizon_Plus"].astype("boolean").fillna(False).mean() * 100)),
+            ("İndirim geçmişi", lambda d: float(d["Has_Sale_History"].astype("boolean").fillna(False).mean() * 100)),
+            ("<10 puanlı küçük oyun", lambda d: float(d["populerlik"].lt(10).mean() * 100)),
+        ]
+    else:
+        gostergeler = [
+            ("DLC (ek paket) var", lambda d: float(d["dlc_count"].astype("Float64").gt(0).fillna(False).mean() * 100)),
+            ("2+ tanıtım videosu", lambda d: float(d["movie_count"].astype("Float64").ge(2).fillna(False).mean() * 100)),
+            ("Resmî web sitesi", lambda d: float(d["has_website"].astype("boolean").fillna(False).mean() * 100)),
+            ("5+ dil desteği", lambda d: float(d["language_count"].astype("Float64").ge(5).fillna(False).mean() * 100)),
+            ("Büyük yayıncı (4+ oyun)", lambda d: float(d["yayinci_portfoy"].astype("Float64").ge(4).fillna(False).mean() * 100)),
+        ]
+
+    olcek = []
+    for etiket, fn in gostergeler:
+        degerler = {}
+        for k in FIYAT_KATMAN_UCRETLI:
+            alt = ucretli.loc[ucretli["fiyat_katmani"].astype(str).eq(k)]
+            degerler[k] = round(fn(alt), 1) if len(alt) else 0.0
+        olcek.append(dict(etiket=etiket, degerler=degerler))
+
+    return pazar, tur_fiyat, olcek
 
 
 def _platform_hesapla(veri, platform):
@@ -173,10 +276,25 @@ def _platform_hesapla(veri, platform):
         izgara.append(np.round(np.maximum(np.expm1(tahmin), 0), 1).tolist())
         benzer.append((yakin & maske).sum(axis=1).tolist())
 
+    # Gerçek oyunlar: her fiyat bandındaki (±$2,5) toplam ve oyun başına aylık ilgi
+    ilgi, fiyat = np.expm1(y), bilgi["fiyat"].to_numpy()
+    bant = {}
+    for f in FIYATLAR:
+        a = ilgi[(fiyat >= f - 2.5) & (fiyat <= f + 2.5)]
+        bant[f] = dict(
+            n=len(a), toplam=float(a.sum()), medyan=float(np.median(a)), p90=float(np.percentile(a, 90)), ilgi=a,
+        )
+    ucuz, pahali = bant[FIYATLAR[0]], bant[FIYATLAR[-1]]
+    ucuz["gecen"] = int((ucuz["ilgi"] > pahali["medyan"]).sum())
+    for b in bant.values():
+        del b["ilgi"]
+
+    pazar, tur_fiyat, olcek = _pazar_ve_nedenler(veri, platform)
     return dict(
-        n=len(y), turler=turler, yillar=yillar, etki=etki, katki=katki,
+        n=len(y), turler=turler, yillar=yillar, etki=etki, katki=katki, bant=bant,
         r2_fiyat=r2[("fiyat",)], r2_tam=r2[tuple(ETKENLER)], r2_dogrusal=r2_dogrusal,
         kapsama=kapsama, izgara=izgara, benzer=benzer,
+        pazar=pazar, tur_fiyat=tur_fiyat, olcek=olcek,
     )
 
 
@@ -184,6 +302,11 @@ def fiyat_ilgi_compute(mq, sv):
     """İki mağaza için dört etkenli modelleri ayrı ayrı kurar."""
     with threadpool_limits(1):
         return {p: _platform_hesapla(veri, p) for p, veri in ((QUEST, mq), (STEAM, sv))}
+
+
+def _tam(v):
+    """Binlik ayraçlı tam sayı (14.108); toplamları kısaltmadan yazmak için."""
+    return f"{v:,.0f}".replace(",", ".")
 
 
 def _yuzde(v):
@@ -242,16 +365,28 @@ def _etki_figuru(r):
     for etken in ETKENLER:
         for col, p in enumerate(PLATFORMLAR, 1):
             satirlar = r[p]["etki"][etken]
+            tipik = [fmt_sayi(s[1], 1) for s in satirlar]
+            if etken == "fiyat":
+                # Fiyat görünümünde bantlardaki bütün oyunların toplam ilgisi de yazılır
+                toplam = [_tam(r[p]["bant"][f]["toplam"]) for f in FIYATLAR]
+                yazi = [f"<b>{t}</b> / oyun  ·  Σ {top}" for t, top in zip(tipik, toplam)]
+                ek = "Banttaki bütün oyunların toplamı: %{customdata[1]} / ay<br>"
+            else:
+                toplam, yazi, ek = [""] * len(satirlar), tipik, ""
             fig.add_trace(go.Bar(
                 y=[s[0] for s in satirlar], x=[s[1] for s in satirlar], orientation="h",
                 visible=etken == "fiyat", marker_color=PLATFORM_RENK[p], showlegend=False,
-                text=[fmt_sayi(s[1], 1) for s in satirlar], textposition="outside",
+                text=yazi, textposition="outside",
                 textfont=dict(size=13), cliponaxis=False,
-                customdata=[fmt_sayi(s[2], 0) for s in satirlar],
-                hovertemplate=f"<b>%{{y}}</b> · {p}<br>Beklenen tipik ilgi: %{{text}} / ay<br>"
-                              "Verideki oyun: %{customdata}<extra></extra>",
+                customdata=[[fmt_sayi(s[2], 0), top, t] for s, top, t in zip(satirlar, toplam, tipik)],
+                hovertemplate=f"<b>%{{y}}</b> · {p}<br>Beklenen tipik ilgi: %{{customdata[2]}} / ay<br>"
+                              f"{ek}Verideki oyun: %{{customdata[0]}}<extra></extra>",
             ), row=1, col=col)
-    alt_baslik = "Diğer üç etken aynı kalırken modelin beklediği tipik aylık ilgi"
+    def alt_baslik(etken):
+        temel = "Çubuk: diğer üç etken aynı kalırken modelin tipik bir oyundan beklediği aylık ilgi"
+        if etken == "fiyat":
+            return temel + " · Σ: o fiyattaki (±$2,5) bütün gerçek oyunların toplam aylık ilgisi"
+        return temel
 
     def ana_baslik(etken):
         return f"{ETKENLER[etken]} değişince beklenen ilgi nasıl değişiyor?"
@@ -263,10 +398,10 @@ def _etki_figuru(r):
             satirlar = r[p]["etki"][etken]
             ayar[f"yaxis{ek}.categoryarray"] = [s[0] for s in satirlar]
             ayar[f"yaxis{ek}.range"] = [len(satirlar) - 0.5, -0.5]
-            ayar[f"xaxis{ek}.range"] = [0, max(s[1] for s in satirlar) * 1.2]
+            ayar[f"xaxis{ek}.range"] = [0, max(s[1] for s in satirlar) * (2.1 if etken == "fiyat" else 1.2)]
         return ayar
 
-    baslik(fig, ana_baslik("fiyat"), alt_baslik)
+    baslik(fig, ana_baslik("fiyat"), alt_baslik("fiyat"))
     fig.update_xaxes(visible=False)
     fig.update_yaxes(type="category", categoryorder="array", showgrid=False, automargin=True, dtick=1)
     fig.update_layout(
@@ -280,7 +415,7 @@ def _etki_figuru(r):
                     {"visible": [e == etken for e in ETKENLER for _ in PLATFORMLAR]},
                     {
                         "title.text": f"<b>{escape(ana_baslik(etken))}</b><br>"
-                                      f"<span style='font-size:13px;color:#475569'>{alt_baslik}</span>",
+                                      f"<span style='font-size:13px;color:#475569'>{escape(alt_baslik(etken))}</span>",
                         **eksenler(etken),
                     },
                 ],
@@ -291,9 +426,342 @@ def _etki_figuru(r):
     return fig
 
 
+_UCUZ_PAHALI_RENK = {
+    QUEST: ("#BFDBFE", "#3B82F6", "#1E3A8A"),
+    STEAM: ("#FED7AA", "#F97316", "#9A3412"),
+}
+
+
+def _ucuz_pahali_ozet(r, p):
+    ucuz, pahali = r[p]["bant"][FIYATLAR[0]], r[p]["bant"][FIYATLAR[-1]]
+    return ucuz, pahali, ucuz["toplam"] / pahali["toplam"]
+
+
+def _ucuz_pahali_figuru(r):
+    """Grafik 3: $5 ve $30 bantları; toplam ilgi ile başarılı ucuz oyun–tipik pahalı oyun kıyası."""
+    # İki "$" aynı metinde LaTeX sanılmasın diye HTML karakteriyle yazılır
+    ucuz_ad, pahali_ad = f"&#36;{FIYATLAR[0]}", f"&#36;{FIYATLAR[-1]}"
+    fig = make_subplots(
+        rows=2, cols=2, horizontal_spacing=0.2, vertical_spacing=0.2,
+        subplot_titles=(
+            f"<b>Meta Quest</b> · banttaki bütün oyunların toplamı (puan / ay)",
+            f"<b>Steam</b> · banttaki bütün oyunların toplamı (yorum / ay)",
+            f"<b>Meta Quest</b> · tek bir oyun (puan / ay)",
+            f"<b>Steam</b> · tek bir oyun (yorum / ay)",
+        ),
+    )
+    for col, p in enumerate(PLATFORMLAR, 1):
+        ucuz, pahali, oran = _ucuz_pahali_ozet(r, p)
+        acik, orta, koyu = _UCUZ_PAHALI_RENK[p]
+        # Üst: toplam ilgi
+        etiketler = [f"{ucuz_ad} oyunlar ({fmt_sayi(ucuz['n'], 0)} oyun)", f"{pahali_ad} oyunlar ({fmt_sayi(pahali['n'], 0)} oyun)"]
+        degerler = [ucuz["toplam"], pahali["toplam"]]
+        fig.add_trace(go.Bar(
+            y=etiketler, x=degerler, orientation="h", marker_color=[orta, koyu], showlegend=False,
+            text=[f"<b>{_tam(v)}</b>" for v in degerler], textposition="outside",
+            textfont=dict(size=14), cliponaxis=False,
+            hovertemplate=f"{p} · %{{y}}<br>Toplam aylık ilgi: %{{text}}<extra></extra>",
+        ), row=1, col=col)
+        fig.update_xaxes(range=[0, max(degerler) * 1.35], row=1, col=col)
+        kat = oran if oran >= 1 else 1 / oran
+        kim = ucuz_ad if oran >= 1 else pahali_ad
+        fig.add_annotation(
+            xref=f"x{col if col > 1 else ''} domain", yref=f"y{col if col > 1 else ''} domain",
+            x=1, y=-0.18, xanchor="right", yanchor="top", showarrow=False, align="right",
+            text=f"<b>{kim} oyunlar toplamda {fmt_sayi(kat, 1)} kat fazla ilgi alıyor</b>",
+            font=dict(size=13, color=PLATFORM_RENK[p]),
+        )
+        # Alt: tek oyun
+        etiketler = [
+            f"Tipik {ucuz_ad} oyun (ortanca)",
+            f"Başarılı {ucuz_ad} oyun (ilk %10)",
+            f"Tipik {pahali_ad} oyun (ortanca)",
+        ]
+        degerler = [ucuz["medyan"], ucuz["p90"], pahali["medyan"]]
+        fig.add_trace(go.Bar(
+            y=etiketler, x=degerler, orientation="h", marker_color=[acik, orta, koyu], showlegend=False,
+            text=[f"<b>{fmt_sayi(v, 1)}</b>" for v in degerler], textposition="outside",
+            textfont=dict(size=14), cliponaxis=False,
+            hovertemplate=f"{p} · %{{y}}<br>Aylık ilgi: %{{x:.1f}}<extra></extra>",
+        ), row=2, col=col)
+        fig.update_xaxes(range=[0, max(degerler) * 1.35], row=2, col=col)
+        eks = col + 2
+        fig.add_annotation(
+            xref=f"x{eks} domain", yref=f"y{eks} domain",
+            x=1, y=-0.18, xanchor="right", yanchor="top", showarrow=False, align="right",
+            text=(
+                f"<b>{fmt_sayi(ucuz['gecen'], 0)} / {fmt_sayi(ucuz['n'], 0)} {ucuz_ad} oyun "
+                f"(%{fmt_sayi(100 * ucuz['gecen'] / ucuz['n'], 0)})</b> tipik bir {pahali_ad} oyunu geçiyor"
+            ),
+            font=dict(size=13, color=PLATFORM_RENK[p]),
+        )
+    q_oran, s_oran = (_ucuz_pahali_ozet(r, p)[2] for p in PLATFORMLAR)
+    if (q_oran >= 1) == (s_oran >= 1):
+        ana = f"{ucuz_ad} oyunlar toplamda iki mağazada da {pahali_ad} oyunlardan {'fazla' if q_oran >= 1 else 'az'} ilgi alıyor"
+    else:
+        fazla, az = (STEAM, "Meta Quest’te") if s_oran >= 1 else (QUEST, "Steam’de")
+        ana = f"{ucuz_ad} oyunlar toplamda {fazla}’de {pahali_ad} oyunlardan fazla, {az} az ilgi alıyor"
+    alt = f"Ücretli oyunlar · {ucuz_ad} ve {pahali_ad} bantları ±&#36;2,5 · gerçek veri, model tahmini değil"
+    fig.update_layout(title_text=(
+        f"<b>{ana}</b><br><span style='font-size:13px;color:#475569'>{alt}</span>"
+    ))
+    fig.update_xaxes(visible=False)
+    fig.update_yaxes(autorange="reversed", showgrid=False, automargin=True)
+    fig.update_layout(height=660, bargap=0.3, margin=dict(l=40, r=40, t=120, b=80))
+    return fig
+
+
+def _pazar_bolunme_figuru(r):
+    """Grafik 3: Oyun sayısı payı vs toplam aylık ilgi payı (ilgi bölünmesi ve ücretsiz baskısı)."""
+    fig = make_subplots(
+        rows=1, cols=2, horizontal_spacing=0.14,
+        subplot_titles=("<b>Meta Quest</b> · puan / ay", "<b>Steam</b> · yorum / ay"),
+    )
+    modlar = (("ucretli", "Yalnız ücretli oyunlar"), ("tumu", "Ücretsiz oyunlar dahil"))
+    for mod, _ in modlar:
+        gorunur = mod == "ucretli"
+        for col, p in enumerate(PLATFORMLAR, 1):
+            satirlar = r[p]["pazar"][mod]
+            x = [s["katman"] for s in satirlar]
+            birim = "puan/ay" if p == QUEST else "yorum/ay"
+            fig.add_trace(go.Bar(
+                x=x, y=[s["oyun_payi"] for s in satirlar],
+                name="Oyun sayısı payı (%)", legendgroup="oyun", showlegend=(col == 1 and gorunur),
+                visible=gorunur, marker_color=NOTR,
+                text=[f"%{fmt_sayi(s['oyun_payi'], 0)}" for s in satirlar], textposition="outside",
+                textfont=dict(size=12), cliponaxis=False,
+                customdata=[[fmt_sayi(s["oyun"], 0), fmt_sayi(s["medyan_ilgi"], 1)] for s in satirlar],
+                hovertemplate=(
+                    f"<b>%{{x}}</b> · {p}<br>Oyun sayısı: %{{customdata[0]}} (%{{y:.1f}})<br>"
+                    f"Oyun başı ortanca ilgi: %{{customdata[1]}} {birim}<extra></extra>"
+                ),
+            ), row=1, col=col)
+            fig.add_trace(go.Bar(
+                x=x, y=[s["ilgi_payi"] for s in satirlar],
+                name="Toplam aylık ilgi payı (%)", legendgroup="ilgi", showlegend=(col == 1 and gorunur),
+                visible=gorunur, marker_color=PLATFORM_RENK[p],
+                text=[f"<b>%{fmt_sayi(s['ilgi_payi'], 0)}</b>" for s in satirlar], textposition="outside",
+                textfont=dict(size=12), cliponaxis=False,
+                customdata=[[fmt_sayi(s["toplam_ilgi"], 0), fmt_sayi(s["medyan_ilgi"], 1)] for s in satirlar],
+                hovertemplate=(
+                    f"<b>%{{x}}</b> · {p}<br>Toplam aylık ilgi: %{{customdata[0]}} {birim} (%{{y:.1f}})<br>"
+                    f"Oyun başı ortanca ilgi: %{{customdata[1]}} {birim}<extra></extra>"
+                ),
+            ), row=1, col=col)
+
+    def _y_ust(mod):
+        return max(
+            max(s["oyun_payi"], s["ilgi_payi"])
+            for p in PLATFORMLAR for s in r[p]["pazar"][mod]
+        ) * 1.18
+
+    ana_baslik = {
+        "ucretli": "Ucuz oyunlar çok kalabalık: toplam ilgiyi bölüştükleri için oyun başına düşük kalıyorlar",
+        "tumu": "Ücretsiz oyunlar dahil edilince Meta Quest’te toplam ilginin %80’i ücretsizde toplanıyor",
+    }
+    alt_baslik = "Gri çubuk: fiyattaki oyunların payı · Renkli çubuk: toplam aylık ilginin payı"
+    baslik(fig, ana_baslik["ucretli"], alt_baslik)
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(visible=False, range=[0, _y_ust("ucretli")])
+    fig.update_layout(
+        barmode="group", bargap=0.26, bargroupgap=0.08, height=510,
+        margin=dict(l=30, r=30, t=168, b=65),
+        legend=dict(orientation="h", yanchor="top", y=-0.1, xanchor="left", x=0.0, font=dict(size=13)),
+        updatemenus=[dict(
+            type="buttons", direction="right", showactive=True, x=0.0, xanchor="left", y=1.08, yanchor="bottom",
+            bgcolor="#F8FAFC", bordercolor="#CBD5E1", font=dict(size=13, color="#0F172A"),
+            buttons=[dict(
+                label=etiket, method="update",
+                args=[
+                    {
+                        "visible": [m == mod for m, _ in modlar for _ in range(4)],
+                        "showlegend": [
+                            (m == mod and i in (0, 1))
+                            for m, _ in modlar for i in range(4)
+                        ],
+                    },
+                    {
+                        "title.text": f"<b>{escape(ana_baslik[mod])}</b><br>"
+                                      f"<span style='font-size:13px;color:#475569'>{alt_baslik}</span>",
+                        "yaxis.range": [0, _y_ust(mod)],
+                        "yaxis2.range": [0, _y_ust(mod)],
+                    },
+                ],
+            ) for mod, etiket in modlar],
+        )],
+    )
+    return fig
+
+
+def _tur_fiyat_toplam_figuru(r):
+    """Grafik 4: Oyun sayısından bağımsız tür × fiyat toplam aylık ilgisi vs oyun başına ortanca ilgi."""
+    fig = make_subplots(
+        rows=1, cols=2, horizontal_spacing=0.22,
+        subplot_titles=("<b>Meta Quest</b> · puan / ay", "<b>Steam</b> · yorum / ay"),
+    )
+    renkler = {QUEST: "Blues", STEAM: "Oranges"}
+    modlar = (
+        ("toplam", "Toplam aylık ilgi (pazar büyüklüğü)"),
+        ("medyan", "Oyun başına tipik ilgi (ortanca)"),
+    )
+    for mod, _ in modlar:
+        gorunur = mod == "toplam"
+        for col, p in enumerate(PLATFORMLAR, 1):
+            tf = r[p]["tur_fiyat"]
+            z = tf[mod]
+            birim = "puan/ay" if p == QUEST else "yorum/ay"
+            if mod == "toplam":
+                metin = [
+                    [f"<b>{fmt_sayi(v, 0)}</b><br>({fmt_sayi(o, 0)} oyun)" for v, o in zip(sat_z, sat_o)]
+                    for sat_z, sat_o in zip(z, tf["oyun"])
+                ]
+                hover = (
+                    f"<b>%{{y}} · %{{x}}</b> ({p})<br>"
+                    f"Toplam aylık ilgi: %{{z:,.0f}} {birim} (%{{customdata[0]:.1f}})<br>"
+                    f"Oyun sayısı: %{{customdata[1]}}<br>"
+                    f"Oyun başı ortanca: %{{customdata[2]}} {birim}<extra></extra>"
+                )
+            else:
+                metin = [
+                    [f"<b>{fmt_sayi(v, 1)}</b><br>({fmt_sayi(o, 0)} oyun)" for v, o in zip(sat_z, sat_o)]
+                    for sat_z, sat_o in zip(z, tf["oyun"])
+                ]
+                hover = (
+                    f"<b>%{{y}} · %{{x}}</b> ({p})<br>"
+                    f"Oyun başı ortanca: %{{z:.1f}} {birim}<br>"
+                    f"Oyun sayısı: %{{customdata[1]}}<br>"
+                    f"Toplam aylık ilgi: %{{customdata[3]}} {birim}<extra></extra>"
+                )
+            custom = [
+                [
+                    [tf["toplam_pay"][i][j], fmt_sayi(tf["oyun"][i][j], 0),
+                     fmt_sayi(tf["medyan"][i][j], 1), fmt_sayi(tf["toplam"][i][j], 0)]
+                    for j in range(len(tf["katmanlar"]))
+                ]
+                for i in range(len(tf["turler"]))
+            ]
+            fig.add_trace(go.Heatmap(
+                z=z, x=tf["katmanlar"], y=tf["turler"],
+                colorscale=renkler[p], showscale=False, visible=gorunur,
+                text=metin, texttemplate="%{text}", textfont=dict(size=12),
+                customdata=custom, hovertemplate=hover, xgap=3, ygap=3,
+            ), row=1, col=col)
+
+    ana_baslik = {
+        "toplam": "Oyun sayısından bağımsız toplam ilgi: Steam’de <$10, Quest’te $10–20 önde",
+        "medyan": "Oyun başına ortancaya geçince tablo tersine dönüyor: en yüksek değerler $20+ bandında",
+    }
+    alt_baslik = "En çok toplam ilgi çeken 8 tür · çok türlü oyunların ilgisi türleri arasında eşit bölüştürüldü"
+    baslik(fig, ana_baslik["toplam"], alt_baslik)
+    fig.update_xaxes(showgrid=False, side="top")
+    fig.update_yaxes(autorange="reversed", showgrid=False, automargin=True)
+    fig.update_layout(
+        height=560, margin=dict(l=115, r=30, t=185, b=25),
+        updatemenus=[dict(
+            type="buttons", direction="right", showactive=True, x=0.0, xanchor="left", y=1.12, yanchor="bottom",
+            bgcolor="#F8FAFC", bordercolor="#CBD5E1", font=dict(size=13, color="#0F172A"),
+            buttons=[dict(
+                label=etiket, method="update",
+                args=[
+                    {"visible": [m == mod for m, _ in modlar for _ in PLATFORMLAR]},
+                    {
+                        "title.text": f"<b>{escape(ana_baslik[mod])}</b><br>"
+                                      f"<span style='font-size:13px;color:#475569'>{alt_baslik}</span>",
+                    },
+                ],
+            ) for mod, etiket in modlar],
+        )],
+    )
+    return fig
+
+
+def _olcek_figuru(r):
+    """Grafik 5: Fiyat arttıkça yapım ölçeği, pazarlama ve mağaza görünürlüğü nasıl değişiyor?"""
+    fig = make_subplots(
+        rows=1, cols=2, horizontal_spacing=0.26,
+        subplot_titles=("<b>Meta Quest</b> · fiyat katmanına göre (%)", "<b>Steam</b> · fiyat katmanına göre (%)"),
+    )
+    renk_haritasi = {QUEST: _KATMAN_RENK, STEAM: _KATMAN_RENK_STEAM}
+    for col, p in enumerate(PLATFORMLAR, 1):
+        satirlar = r[p]["olcek"]
+        y = [s["etiket"] for s in satirlar]
+        for k in FIYAT_KATMAN_UCRETLI:
+            x = [s["degerler"][k] for s in satirlar]
+            fig.add_trace(go.Bar(
+                y=y, x=x, orientation="h", name=f"{p} · {k}" if col == 2 else k,
+                legendgroup=k, showlegend=(col == 1),
+                marker_color=renk_haritasi[p][k],
+                text=[f"%{fmt_sayi(v, 0)}" for v in x], textposition="outside",
+                textfont=dict(size=11.5), cliponaxis=False,
+                hovertemplate=f"<b>%{{y}}</b> · {p} ({k}): %{{x:.1f}}%<extra></extra>",
+            ), row=1, col=col)
+
+    baslik(
+        fig,
+        "Fiyat yalnızca etiket değil: pahalı oyunlar daha büyük, daha çok tanıtılan yapımlar",
+        "Ücretli oyunlarda fiyat katmanına göre yapım ölçeği, pazarlama ve görünürlük göstergelerinin oranı (%)",
+    )
+    fig.update_xaxes(visible=False, range=[0, 108])
+    fig.update_yaxes(autorange="reversed", showgrid=False, automargin=True)
+    fig.update_layout(
+        barmode="group", bargap=0.22, bargroupgap=0.06, height=520,
+        margin=dict(l=155, r=40, t=118, b=65),
+        legend=dict(
+            orientation="h", yanchor="top", y=-0.1, xanchor="left", x=0.0, font=dict(size=13),
+            title=dict(text="Fiyat katmanı (solda mavi, sağda turuncu tonlar): "),
+        ),
+    )
+    return fig
+
+
 def fiyat_ilgi_figures(mq, sv, r):
-    """[katki_fig, etki_fig] figür listesini döndürür."""
-    return [_katki_figuru(r), _etki_figuru(r)]
+    """[katki_fig, etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig] figür listesini döndürür."""
+    return [
+        _katki_figuru(r),
+        _etki_figuru(r),
+        _ucuz_pahali_figuru(r),
+        _pazar_bolunme_figuru(r),
+        _tur_fiyat_toplam_figuru(r),
+        _olcek_figuru(r),
+    ]
+
+
+def _ucuz_pahali_metni(r):
+    ucuz_ad, pahali_ad = f"${FIYATLAR[0]}", f"${FIYATLAR[-1]}"
+    cumleler = []
+    for p, ad, birim in ((QUEST, "Meta Quest’te", "puan"), (STEAM, "Steam’de", "yorum")):
+        ucuz, pahali, oran = _ucuz_pahali_ozet(r, p)
+        yon = f"{fmt_sayi(oran, 1)} kat fazla" if oran >= 1 else f"yaklaşık yarısı kadar" if 0.4 <= oran <= 0.6 else f"{fmt_sayi(1 / oran, 1)} kat az"
+        basari = (
+            f"ilk %10’a giren başarılı bir {ucuz_ad} oyun ({fmt_sayi(ucuz['p90'], 1)}) tipik bir {pahali_ad} oyunu "
+            f"({fmt_sayi(pahali['medyan'], 1)}) {'geçiyor' if ucuz['p90'] > pahali['medyan'] else 'geçemiyor'}"
+        )
+        cumleler.append(
+            f"{ad} {fmt_sayi(ucuz['n'], 0)} tane {ucuz_ad} oyun toplamda ayda <b>{_tam(ucuz['toplam'])}</b> {birim}, "
+            f"{fmt_sayi(pahali['n'], 0)} tane {pahali_ad} oyun <b>{_tam(pahali['toplam'])}</b> {birim} alıyor; "
+            f"ucuz bant toplamda <b>{yon}</b>. Tek tek bakınca {basari}; "
+            f"{ucuz_ad} oyunların <b>%{fmt_sayi(100 * ucuz['gecen'] / ucuz['n'], 0)}</b>’i tipik {pahali_ad} oyundan fazla ilgi görüyor."
+        )
+    paylar = [
+        f"{ad} %{fmt_sayi(100 * r[p]['bant'][FIYATLAR[0]]['gecen'] / r[p]['bant'][FIYATLAR[0]]['n'], 0)}"
+        for p, ad in ((QUEST, "Quest"), (STEAM, "Steam"))
+    ]
+    mesaj = (
+        " ".join(cumleler)
+        + f" <b>Yani:</b> Başarılı bir ucuz oyun tipik bir {pahali_ad} oyundan fazla ilgi alabilir, ama bunu ucuz oyunların "
+        f"azı başarıyor ({', '.join(paylar)}); tipik ucuz oyun tipik pahalı oyunun çok gerisinde kalıyor."
+    )
+    okuma = (
+        f"Üstte o fiyattaki bütün oyunların aylık ilgisi toplanmıştır: pazarda {ucuz_ad} ve {pahali_ad} oyunlara giden toplam ilgi. "
+        f"Altta tek bir oyun düzeyine inilir: ortadaki çubuk {ucuz_ad} oyunların ilk %10’unun alt sınırıdır, yani "
+        "‘başarılı ucuz oyun’ en az bu kadar ilgi alır. İki mağazanın birimi farklıdır; çubukları mağaza içinde karşılaştırın."
+    )
+    dikkat = (
+        f"Bu grafik model tahmini değil, gerçek oyunların ilgisidir; {pahali_ad} bandında az oyun olduğu için "
+        "tek bir çok başarılı oyun toplamı belirgin biçimde yükseltebilir. Satış adedi verimizde yok; "
+        "aylık puan veya yorum sayısı satışın dolaylı göstergesidir."
+    )
+    return mesaj, okuma, dikkat
 
 
 def fiyat_ilgi_text(r):
@@ -343,14 +811,104 @@ def fiyat_ilgi_text(r):
     )
     okuma_2 = (
         "Üstteki düğmelerden bir etken seçin. Çubuklar, yalnız o etken değişseydi modelin tipik bir oyundan "
-        "bekleyeceği aylık ilgiyi gösterir. İki mağazanın birimi farklıdır; çubukları mağaza içinde karşılaştırın."
+        "bekleyeceği aylık ilgiyi gösterir. Fiyat görünümünde Σ ile yazılan sayı, o fiyattaki bütün gerçek oyunların "
+        "toplam aylık ilgisidir: oyun başına ilgi düşük olsa da kalabalık bir fiyat bandı toplamda çok ilgi çekebilir. "
+        "İki mağazanın birimi farklıdır; çubukları mağaza içinde karşılaştırın."
     )
     dikkat_2 = (
         "Bunlar neden-sonuç değildir: fiyatı yükseltmenin ilgiyi artıracağı anlamına gelmez, büyük yapımlar zaten pahalı çıkar. "
         "Yeni oyunlar ilk aylarında daha çok puan ve yorum topladığı için son yıllar yüksek görünür. "
         "Steam verisi tüm mağaza değil, en görünür dilimden rastgele seçilen 2.000 VR dışı oyundur."
     )
-    return [(mesaj_1, okuma_1, dikkat_1), (mesaj_2, okuma_2, dikkat_2)]
+    def _pazar_satir(p, mod, katman):
+        return next(s for s in r[p]["pazar"][mod] if s["katman"] == katman)
+
+    q_u10 = _pazar_satir(QUEST, "ucretli", "<$10")
+    q_u20 = _pazar_satir(QUEST, "ucretli", "$10–20")
+    q_u20p = _pazar_satir(QUEST, "ucretli", "$20+")
+    q_ucr = _pazar_satir(QUEST, "tumu", "Ücretsiz")
+    s_u10 = _pazar_satir(STEAM, "ucretli", "<$10")
+    s_u20p = _pazar_satir(STEAM, "ucretli", "$20+")
+
+    mesaj_3 = (
+        f"Düz mantık aslında kısmen doğru: Steam’de ücretli oyunların <b>en yüksek toplam ilgisi</b> "
+        f"ucuz (<$10) katmanda (<b>%{fmt_sayi(s_u10['ilgi_payi'], 0)}</b>); ama bu katmanda oyunların "
+        f"<b>%{fmt_sayi(s_u10['oyun_payi'], 0)}</b>’i yığıldığı için ilgi çok fazla oyuna bölünüyor ve oyun başına "
+        f"ortanca {fmt_sayi(s_u10['medyan_ilgi'], 1)} yoruma düşüyor ($20+’da oyun payı %{fmt_sayi(s_u20p['oyun_payi'], 0)}, "
+        f"ilgi payı %{fmt_sayi(s_u20p['ilgi_payi'], 0)}). Meta Quest’te ise buna bir de <b>ücretsiz oyun baskısı</b> ekleniyor: "
+        f"tüm mağaza ilgisinin <b>%{fmt_sayi(q_ucr['ilgi_payi'], 0)}</b>’i ücretsiz oyunlara aktığı için ücretlide en büyük "
+        f"pasta $10–20 katmanında (%{fmt_sayi(q_u20['ilgi_payi'], 0)}); <$10’daki oyunların %{fmt_sayi(q_u10['oyun_payi'], 0)}’i "
+        f"toplam ilginin yalnız %{fmt_sayi(q_u10['ilgi_payi'], 0)} kadarını bölüşüyor. "
+        "<b>Yani:</b> Fiyat arttıkça oyun başına ilginin yükselmesinin ilk sebebi, ucuz bantta çok daha fazla oyunun aynı pastayı paylaşmasıdır."
+    )
+    okuma_3 = (
+        "Her fiyat katmanında gri çubuk oyun sayısının payını, renkli çubuk toplam aylık ilginin payını gösterir. "
+        "Gri çubuk renkliden uzunsa o katmanda oyun bolluğu ilgiyi bölüyor demektir. Üstteki düğmeyle ücretsiz oyunları da ekleyebilirsiniz."
+    )
+    dikkat_3 = (
+        "ML-2 regresyon modeli tek bir oyunun beklenen ilgisini tahmin eder; pazarın toplam büyüklüğünü değil. "
+        "Bu yüzden kalabalık bir fiyat katmanı toplamda çok ilgi çekse bile oyun başına düşük görünebilir."
+    )
+
+    def _en_buyuk_hucre(p, alan):
+        tf = r[p]["tur_fiyat"]
+        en_i, en_j, en_v = 0, 0, -1.0
+        for i, sat in enumerate(tf[alan]):
+            for j, v in enumerate(sat):
+                if v > en_v:
+                    en_i, en_j, en_v = i, j, v
+        return tf["turler"][en_i], tf["katmanlar"][en_j], en_v, tf["oyun"][en_i][en_j]
+
+    q_t_tur, q_t_kat, q_t_val, q_t_n = _en_buyuk_hucre(QUEST, "toplam")
+    s_t_tur, s_t_kat, s_t_val, s_t_n = _en_buyuk_hucre(STEAM, "toplam")
+    q_m_tur, q_m_kat, q_m_val, _ = _en_buyuk_hucre(QUEST, "medyan")
+    s_m_tur, s_m_kat, s_m_val, _ = _en_buyuk_hucre(STEAM, "medyan")
+
+    mesaj_4 = (
+        f"Oyun sayısından bağımsız toplam aylık ilgiye bakınca tablo değişiyor: en büyük toplam ilgi "
+        f"Meta Quest’te <b>{q_t_tur} · {q_t_kat}</b> ({fmt_sayi(q_t_val, 0)} puan/ay, {fmt_sayi(q_t_n, 0)} oyun), "
+        f"Steam’de <b>{s_t_tur} · {s_t_kat}</b> ({fmt_sayi(s_t_val, 0)} yorum/ay, {fmt_sayi(s_t_n, 0)} oyun) hücresinde. "
+        f"Oysa oyun başına ortancaya geçince zirve Meta Quest’te <b>{q_m_tur} · {q_m_kat}</b> ({fmt_sayi(q_m_val, 1)}), "
+        f"Steam’de <b>{s_m_tur} · {s_m_kat}</b> ({fmt_sayi(s_m_val, 1)}) hücresine kayıyor. "
+        "<b>Yani:</b> Pazar talebinin nerede toplandığını görmek için toplam ilgiye, tek bir oyunun rekabet sonrası payını görmek için ortancaya bakın."
+    )
+    okuma_4 = (
+        "Isı haritasında koyu renk daha yüksek değeri gösterir. Her hücrede değerin altında o hücredeki oyun sayısı yazar. "
+        "Üstteki düğmeyle 'Toplam aylık ilgi' ve 'Oyun başına tipik ilgi' görünümleri arasında geçiş yapıp sıcak noktaların nasıl kaydığını izleyin."
+    )
+    dikkat_4 = (
+        "Bir oyun birden fazla tür taşıyabilir; toplam ilgide çift sayımı önlemek için her oyunun aylık ilgisi kendi türleri arasında eşit bölüştürüldü."
+    )
+
+    def _olcek_val(p, etiket, katman):
+        return next(s["degerler"][katman] for s in r[p]["olcek"] if s["etiket"] == etiket)
+
+    mesaj_5 = (
+        f"İlgi bölünmesi tek sebep değil: pahalı oyunlarla ucuz oyunlar aynı kalibrede ürünler değil. "
+        f"Meta Quest’te 2 GB üzeri büyük yapımların payı <$10’da <b>%{fmt_sayi(_olcek_val(QUEST, 'Büyük yapım (≥2 GB)', '<$10'), 0)}</b> "
+        f"iken $20+’da <b>%{fmt_sayi(_olcek_val(QUEST, 'Büyük yapım (≥2 GB)', '$20+'), 0)}</b> düzeyine çıkıyor; Horizon+ vitrinine girme "
+        f"ve indirim geçmişi de üst katmanda belirgin biçimde yüksek. Buna karşılık 10 puana bile ulaşamayan küçük projeler "
+        f"<$10’da <b>%{fmt_sayi(_olcek_val(QUEST, '<10 puanlı küçük oyun', '<$10'), 0)}</b>, $20+’da yalnız "
+        f"<b>%{fmt_sayi(_olcek_val(QUEST, '<10 puanlı küçük oyun', '$20+'), 0)}</b>. "
+        f"Steam’de de $20+ oyunlarda DLC (%{fmt_sayi(_olcek_val(STEAM, 'DLC (ek paket) var', '<$10'), 0)} → "
+        f"%{fmt_sayi(_olcek_val(STEAM, 'DLC (ek paket) var', '$20+'), 0)}), çoklu video ve büyük yayıncı payı 2–3 kat daha yüksek. "
+        "<b>Yani:</b> Pahalı fiyat ilgiyi yaratmıyor; büyük bütçeli, çok tanıtılan ve sonradan indirime giren yapımlar yüksek liste fiyatıyla çıktığı için fiyat yüksek ilgiyle birlikte görünüyor."
+    )
+    okuma_5 = (
+        "Her satır bir yapım ölçeği veya görünürlük göstergesini, üç çubuk ise <$10, $10–20 ve $20+ fiyat katmanlarındaki oranını (%) gösterir. "
+        "Çubuklar aşağıdan yukarıya değil, fiyattan fiyata nasıl açıldığına göre okunur."
+    )
+    dikkat_5 = (
+        "Verideki fiyat, indirim öncesi liste fiyatıdır. Pahalı oyunlar daha sık indirime girdiği için oyuncuların bir bölümü bu büyük yapımları aslında daha düşük fiyattan satın alır."
+    )
+    return [
+        (mesaj_1, okuma_1, dikkat_1),
+        (mesaj_2, okuma_2, dikkat_2),
+        _ucuz_pahali_metni(r),
+        (mesaj_3, okuma_3, dikkat_3),
+        (mesaj_4, okuma_4, dikkat_4),
+        (mesaj_5, okuma_5, dikkat_5),
+    ]
 
 
 def fiyat_ilgi_hesaplayici_html(r):
