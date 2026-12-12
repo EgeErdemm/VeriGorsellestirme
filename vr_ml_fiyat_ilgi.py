@@ -15,6 +15,7 @@ Sınama yayıncıya göre bölünür: bir yayıncının oyunları aynı anda hem
 """
 
 from html import escape
+from itertools import product
 import json
 from uuid import uuid4
 
@@ -43,6 +44,10 @@ _MIN_TUR_OYUN = 30
 SATIS_CARPANI = 100
 MAGAZA_PAYI = 0.30
 KAZANC_GRUPLARI = ("$5 ve altı", "$10", "$15", "$20", "$25", "$30", "$35+")
+# İkinci senaryo: pahalı oyunda alıcıların daha büyük kısmı yorum yazar, yani yorum başına satış
+# fiyatla azalır. Bu sayılar ölçüm değil, varsayımdır.
+KADEMELI_CARPAN = dict(zip(KAZANC_GRUPLARI, (150, 120, 110, 100, 90, 80, 70)))
+KAZANC_SENARYOLARI = (("kazanc", "Her fiyatta 100 satış"), ("kazanc_kademeli", "Pahalı oyunda yorum oranı daha yüksek"))
 _TUM_TURLER = "Tüm türler"
 _TOHUM = 42
 _TEKRAR = 3  # sınama bölmeleri üç farklı karıştırmayla tekrarlanır
@@ -85,8 +90,8 @@ def _hazirla(veri, platform):
     return bloklar, bilgi, list(tur.columns), yayinci.to_numpy(dtype=str), y
 
 
-def _magaza_kazanci(veri):
-    """Varsayımsal mağaza geliri: aylık ilgi × SATIS_CARPANI × liste fiyatı × MAGAZA_PAYI.
+def _magaza_kazanci(veri, carpanlar):
+    """Varsayımsal mağaza geliri: aylık ilgi × fiyat grubunun çarpanı × liste fiyatı × MAGAZA_PAYI.
 
     Her ücretli oyun tek bir fiyat grubunda sayılır. Çok türlü oyunun satışı ve kazancı
     türleri arasında eşit bölünür; böylece türlerin toplamı mağaza toplamını aşmaz.
@@ -96,11 +101,12 @@ def _magaza_kazanci(veri):
         & veri["cikis_yili"].notna() & veri["turler"].str.len().gt(0)
     )
     d = veri.loc[uygun]
-    satis = d["aylik_populerlik"].astype(float) * SATIS_CARPANI
     fiyat = d["fiyat"].astype(float)
+    grup = pd.cut(fiyat, [0, 7.5, 12.5, 17.5, 22.5, 27.5, 32.5, np.inf], right=False, labels=KAZANC_GRUPLARI).astype(str)
+    satis = d["aylik_populerlik"].astype(float) * grup.map(carpanlar).astype(float)
     t = pd.DataFrame({
         "oyun": d["baslik"].astype(str), "satis": satis, "kazanc": satis * fiyat * MAGAZA_PAYI,
-        "grup": pd.cut(fiyat, [0, 7.5, 12.5, 17.5, 22.5, 27.5, 32.5, np.inf], right=False, labels=KAZANC_GRUPLARI).astype(str),
+        "grup": grup,
         "tur": d["turler"].map(lambda ts: list(dict.fromkeys(tr_tur(x) for x in ts))),
     }).reset_index(drop=True)
 
@@ -305,7 +311,8 @@ def _platform_hesapla(veri, platform):
     pazar, tur_fiyat, olcek = _pazar_ve_nedenler(veri, platform)
     return dict(
         n=len(y), turler=turler, yillar=yillar, etki=etki, bant=bant, r2=r2,
-        kazanc=_magaza_kazanci(veri),
+        kazanc=_magaza_kazanci(veri, dict.fromkeys(KAZANC_GRUPLARI, SATIS_CARPANI)),
+        kazanc_kademeli=_magaza_kazanci(veri, KADEMELI_CARPAN),
         kapsama=kapsama, izgara=izgara, benzer=benzer,
         pazar=pazar, tur_fiyat=tur_fiyat, olcek=olcek,
     )
@@ -703,17 +710,21 @@ def _magaza_kazanc_figuru(r):
             "<b>Meta Quest</b> · türe göre mağazaya kalan / ay", "<b>Steam</b> · türe göre mağazaya kalan / ay",
         ),
     )
-    for col, p in enumerate(PLATFORMLAR, 1):
-        k, renk = r[p]["kazanc"], PLATFORM_RENK[p]
+    eksen = {anahtar: {} for anahtar, _ in KAZANC_SENARYOLARI}
+    for (anahtar, _), (col, p) in product(KAZANC_SENARYOLARI, enumerate(PLATFORMLAR, 1)):
+        k, renk, gorunur = r[p][anahtar], PLATFORM_RENK[p], anahtar == "kazanc"
         gruplar = list(k["gruplar"].values())
         # Çubuk boyu pay, yazı ise doğrudan satış adedi ve ciro
         for alan, dolgu, yazi in (
-            ("satis", NOTR, [f"<b>{_adet(g['satis'])}</b> satış" for g in gruplar]),
+            ("satis", NOTR, [
+                f"<b>{_adet(g['satis'])}</b> satış" + ("" if gorunur else f" · yorum × {KADEMELI_CARPAN[ad]}")
+                for ad, g in k["gruplar"].items()
+            ]),
             ("kazanc", renk, [f"<b>{_para(g['kazanc'] / MAGAZA_PAYI)}</b> ciro · mağazaya {_para(g['kazanc'])}" for g in gruplar]),
         ):
             fig.add_trace(go.Bar(
                 y=list(k["gruplar"]), x=[g[f"{alan}_payi"] for g in gruplar], orientation="h",
-                marker_color=dolgu, showlegend=False, offsetgroup=alan,
+                marker_color=dolgu, showlegend=False, visible=gorunur, offsetgroup=alan,
                 text=yazi, textposition="outside", textfont=dict(size=12), cliponaxis=False, constraintext="none",
                 customdata=[
                     [_tam(g["n"]), _tam(g["satis"]), fmt_sayi(g["satis_payi"], 0), _para(g["kazanc"] / MAGAZA_PAYI),
@@ -725,8 +736,9 @@ def _magaza_kazanc_figuru(r):
                               "Ciro: %{customdata[3]} / ay (toplamın %%{customdata[4]} kadarı)<br>"
                               "Mağazaya kalan: %{customdata[5]}<br>En çok kazandıran oyun: %{customdata[6]}<extra></extra>",
             ), row=1, col=col)
+        ek = "" if col == 1 else "2"
         ust = max(max(g["satis_payi"], g["kazanc_payi"]) for g in gruplar)
-        fig.update_xaxes(visible=False, range=[0, ust * 2.1], row=1, col=col)
+        eksen[anahtar][f"xaxis{ek}.range"] = [0, ust * 2.1]
         fig.update_yaxes(type="category", autorange="reversed", showgrid=False, automargin=True, row=1, col=col)
         # Türler: tek bir dev oyunun katkısı açık renkle ayrılır
         adlar, satirlar = list(k["turler"]), list(k["turler"].values())
@@ -735,27 +747,52 @@ def _magaza_kazanc_figuru(r):
                  "En çok kazandıran oyun: %{customdata[2]} (%{customdata[3]})<extra></extra>")
         fig.add_trace(go.Bar(
             y=adlar, x=[t["kazanc"] - t["lider_kazanc"] for t in satirlar], orientation="h", offsetgroup="tur",
-            marker_color=renk, showlegend=False, customdata=bilgi, hovertemplate=ipucu,
+            marker_color=renk, showlegend=False, visible=gorunur, customdata=bilgi, hovertemplate=ipucu,
         ), row=2, col=col)
         fig.add_trace(go.Bar(
             y=adlar, x=[t["lider_kazanc"] for t in satirlar], base=[t["kazanc"] - t["lider_kazanc"] for t in satirlar],
-            orientation="h", offsetgroup="tur", marker_color=_UCUZ_PAHALI_RENK[p][0], showlegend=False,
+            orientation="h", offsetgroup="tur", marker_color=_UCUZ_PAHALI_RENK[p][0], showlegend=False, visible=gorunur,
             text=[f"<b>{_para(t['kazanc'])}</b>" for t in satirlar], textposition="outside",
             textfont=dict(size=13), cliponaxis=False, customdata=bilgi, hovertemplate=ipucu,
         ), row=2, col=col)
-        fig.update_xaxes(visible=False, range=[0, satirlar[0]["kazanc"] * 1.28], row=2, col=col)
-        fig.update_yaxes(autorange="reversed", showgrid=False, automargin=True, row=2, col=col)
-    en_iyi = {p: max(r[p]["kazanc"]["gruplar"].items(), key=lambda g: g[1]["kazanc"])[0] for p in PLATFORMLAR}
-    ana = f"Mağazaya en çok kazandıran fiyat: Quest’te {en_iyi[QUEST]}, Steam’de {en_iyi[STEAM]}".replace("$", "&#36;")
-    alt = (
-        f"Varsayım: 1 puan/yorum = {SATIS_CARPANI} satış, mağaza payı {_yuzde(MAGAZA_PAYI)}<br>"
-        f"Üstte <b style='color:{NOTR}'>gri</b>: satış adedi, <b>renkli</b>: ciro · "
-        "Altta <b>açık renk</b>: türün en çok kazandıran tek oyunu"
-    )
+        eksen[anahtar][f"xaxis{col + 2}.range"] = [0, satirlar[0]["kazanc"] * 1.28]
+        eksen[anahtar][f"yaxis{col + 2}.categoryarray"] = adlar
+        fig.update_yaxes(type="category", categoryorder="array", autorange="reversed", showgrid=False, automargin=True, row=2, col=col)
+    fig.update_xaxes(visible=False)
+
+    def ust_yazi(anahtar):
+        en_iyi = {p: max(r[p][anahtar]["gruplar"].items(), key=lambda g: g[1]["kazanc"])[0] for p in PLATFORMLAR}
+        ana = f"Mağazaya en çok kazandıran fiyat: Quest’te {en_iyi[QUEST]}, Steam’de {en_iyi[STEAM]}"
+        if anahtar == "kazanc":
+            varsayim = f"Varsayım: her fiyatta 1 puan/yorum = {SATIS_CARPANI} satış"
+        else:
+            c = list(KADEMELI_CARPAN.values())
+            varsayim = f"Varsayım: 1 puan/yorum = $5’te {c[0]}, $20’de {c[3]}, $35+’da {c[-1]} satış"
+        alt = (
+            f"{varsayim} · mağaza payı {_yuzde(MAGAZA_PAYI)}<br>"
+            f"Üstte <b style='color:{NOTR}'>gri</b>: satış adedi, <b>renkli</b>: ciro · "
+            "Altta <b>açık renk</b>: türün en çok kazandıran tek oyunu"
+        )
+        # "$" işaretleri LaTeX sanılmasın diye HTML karakteriyle yazılır
+        return f"<b>{ana}</b><br><span style='font-size:13px;color:#475569'>{alt}</span>".replace("$", "&#36;")
+
+    iz = len(fig.data) // len(KAZANC_SENARYOLARI)
     fig.update_layout(
-        title_text=f"<b>{ana}</b><br><span style='font-size:13px;color:#475569'>{alt}</span>",
-        barmode="group", bargap=0.22, bargroupgap=0.04, height=980, margin=dict(l=40, r=40, t=165, b=30),
+        title=dict(text=ust_yazi("kazanc"), yref="container", y=0.97, yanchor="top"), barmode="group", bargap=0.22, bargroupgap=0.04, height=990,
+        margin=dict(l=40, r=40, t=175, b=30),
+        updatemenus=[dict(
+            type="buttons", direction="right", showactive=True, x=0.0, xanchor="left", y=1.045, yanchor="bottom",
+            bgcolor="#F8FAFC", bordercolor="#CBD5E1", font=dict(size=13, color="#0F172A"),
+            buttons=[dict(
+                label=ad, method="update",
+                args=[
+                    {"visible": [i // iz == sira for i in range(len(fig.data))]},
+                    {"title.text": ust_yazi(anahtar), **eksen[anahtar]},
+                ],
+            ) for sira, (anahtar, ad) in enumerate(KAZANC_SENARYOLARI)],
+        )],
     )
+    fig.update_layout({a.replace(".", "_"): v for a, v in eksen["kazanc"].items()})
     return fig
 
 
@@ -792,20 +829,38 @@ def _magaza_kazanc_metni(r):
         (False, True): f"{ucuz_ad} oyunları öne çıkarmak Steam’de satış adedini büyütmeye yarayabilir ama geliri az artırır; "
                        "Quest’te ise ucuz oyunlar ne satışta ne kazançta önde.",
     }.get(tuple(enler), f"{ucuz_ad} oyunlarda satış payı kazanç payından yüksek; öne çıkarmak gelirden çok satış adedine yarar.")
+    # İkinci senaryo: sıralama ve $5 payı ne kadar değişiyor?
+    degisim = []
+    for p, ad in ((QUEST, "Quest’te"), (STEAM, "Steam’de")):
+        once, sonra = r[p]["kazanc"]["gruplar"], r[p]["kazanc_kademeli"]["gruplar"]
+        lider_once, lider_sonra = (max(x, key=lambda a: x[a]["kazanc"]) for x in (once, sonra))
+        degisim.append(
+            f"{ad} {ucuz_ad} cirosu {_para(once[ucuz_ad]['kazanc'] / MAGAZA_PAYI)} yerine "
+            f"<b>{_para(sonra[ucuz_ad]['kazanc'] / MAGAZA_PAYI)}</b> oluyor, en çok kazandıran grup "
+            + (f"yine <b>{lider_sonra}</b>" if lider_once == lider_sonra else f"<b>{lider_sonra}</b> oluyor")
+        )
+    gercekci = (
+        " <b>Daha gerçekçi senaryo:</b> Pahalı oyun alan kişi oyuna daha çok zaman ayırıp daha sık yorum yazabilir; ucuz oyunlar ise "
+        "çoğu zaman indirimde veya paketle alınıp hiç yorum almayabilir. Bu yüzden ucuz oyunda bir yorumun daha çok satışı temsil "
+        "ettiğini varsayan ikinci düğmeyi daha gerçekçi buluyoruz. Bu görünümde " + "; ".join(degisim) + "."
+    )
     okuma = (
+        "Üstteki düğmeyle iki varsayım arasında geçiş yapın: ilki her fiyatta aynı, ikincisi ucuz oyunda daha yüksek yorum başına satış kullanır. "
         "Üstte her oyun kendisine en yakın fiyat grubunda bir kez sayılır. Çubukların boyu o grubun mağaza toplamındaki payıdır; "
         "yanında aylık satış adedi, ciro ve mağazaya kalan tutar yazar. Gri çubuk renkliden uzunsa o grup çok satıyor ama az "
         "kazandırıyor demektir. Altta çubuğun tamamı o türden mağazaya kalan aylık tutardır; açık renkli uç tek bir oyundan gelir. "
         "Birden çok türü olan oyunun kazancı türleri arasında eşit bölünür."
     )
     dikkat = (
-        f"Bu bir senaryo, gerçek satış verisi değil. Her puan veya yorumun {SATIS_CARPANI} satışa denk geldiği ve mağazanın "
+        f"Bu bir senaryo, gerçek satış verisi değil. İlk görünümde her puan veya yorumun {SATIS_CARPANI} satışa denk geldiği ve mağazanın "
         f"{_yuzde(MAGAZA_PAYI)} aldığı varsayıldı. Bu iki sayı değişirse dolar tutarları değişir, paylar ve sıralama değişmez; ama "
-        "oran fiyata veya türe göre farklıysa sıralama da değişebilir. Liste fiyatı kullanıldı; indirimler, ücretsiz oyunlar ve "
+        "oran fiyata veya türe göre farklıysa sıralama da değişebilir. İkinci görünümdeki çarpanlar ("
+        + ", ".join(f"{a}: {c}" for a, c in KADEMELI_CARPAN.items())
+        + ") bizim varsayımımızdır; yorum oranının fiyatla arttığını verimizle ölçemiyoruz. Liste fiyatı kullanıldı; indirimler, ücretsiz oyunlar ve "
         "uygulama içi satın almalar yok. Satış adedi farklı kullanıcı sayısı demek değildir: aynı kişi birkaç oyun alabilir. "
         "Öne çıkarmanın satışı ne kadar artıracağı da bu veriden ölçülemez."
     )
-    return " ".join(cumleler) + " <b>Yani:</b> " + yani, okuma, dikkat
+    return " ".join(cumleler) + gercekci + " <b>Yani:</b> " + yani, okuma, dikkat
 
 
 def fiyat_ilgi_figures(mq, sv, r):
