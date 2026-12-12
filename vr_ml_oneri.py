@@ -23,7 +23,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from vr_lib import FIYAT_KATMANLARI, IS_MODELLERI
-from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, tr_tur
+from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, model_etiketi, tr_tur
 
 QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
@@ -910,7 +910,10 @@ def _degerlendirme_figure(r):
 
 def oneri_figures(mq, sv, r):
     """[degerlendirme_fig, ag_fig] figür listesini döndürür."""
-    return [_degerlendirme_figure(r), _ag_figure(r)]
+    return [
+        model_etiketi(_degerlendirme_figure(r), f"en yakın komşular (k-NN, k = {ONERI_K}) · kosinüs benzerliği"),
+        model_etiketi(_ag_figure(r), f"en yakın komşular (k-NN, k = {AG_KOMSU_K}) · kosinüs benzerliği"),
+    ]
 
 
 def oneri_text(r):
@@ -932,6 +935,8 @@ def oneri_text(r):
     )
     okuma1 = (
         "Renkli çubuk modelin önerilerini, gri çubuk rastgele seçilen oyunları gösterir; aradaki fark modelin katkısıdır. "
+        f"Soldaki ölçü öneri sistemlerinde Precision@{ONERI_K} diye geçer: doğru sayılan, aynı ana türden öneridir "
+        f"(Quest %{_sayi(mq_o['ayni_ana_tur_payi'] * 100, 0)}, Steam %{_sayi(sv_o['ayni_ana_tur_payi'] * 100, 0)}). "
         "Yayıncı adı modele verilmedi; bu yüzden sağdaki karşılaştırma, modelin görmediği bir bilgiyle yapılan bir kontroldür."
     )
     dikkat1 = (
@@ -1033,7 +1038,7 @@ def oneri_arama_html(r):
     #{kok_id} .vo-not {{font-size:12px;color:#475569;margin-top:3px;}}
   </style>
   <div style="font-weight:700;font-size:15px;margin-bottom:2px;">Sevdiğiniz oyunu yazın, benzerlerini görün</div>
-  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;">Aynı model, aynı ağırlıklar (tür, fiyat, iş modeli, vitrin, oyun yaşı). Aranabilen oyunlar: en az {ONERI_MIN_POP} puan/yorumlu aday havuzu ({escape(havuz)}).</div>
+  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;"><b>Model:</b> en yakın komşular (k-NN), kosinüs benzerliği (tür, fiyat, iş modeli, vitrin, oyun yaşı). Aranabilen oyunlar: en az {ONERI_MIN_POP} puan/yorumlu aday havuzu ({escape(havuz)}).</div>
   <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
     <div role="group" aria-label="Mağaza" style="display:flex;gap:6px;">
       <button type="button" class="vo-btn" data-p="" aria-pressed="true">İkisi de</button>

@@ -14,7 +14,7 @@ from sklearn.metrics import adjusted_rand_score, pairwise_distances, silhouette_
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
-from vr_style import ETIKET, NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, tr_tur
+from vr_style import ETIKET, NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, model_etiketi, tr_tur
 
 PLATFORMLAR = ("Meta Quest", "Steam")
 _TOHUM = 42
@@ -126,11 +126,11 @@ def _kume_adlari(merkezler, genel, ortalamalar, turler):
         if ortalamalar.at[i, "ucretsiz"] >= 0.5:
             fiyat = "Ücretsiz ağırlıklı"
         elif ortalama_fiyat < 10:
-            fiyat = "Ucuz (10 $ altı)"
+            fiyat = "Ucuz (<$10)"
         elif ortalama_fiyat < 20:
-            fiyat = "Orta fiyatlı (10–20 $)"
+            fiyat = "Orta fiyatlı ($10–20)"
         else:
-            fiyat = "Pahalı (20 $ üstü)"
+            fiyat = "Pahalı ($20+)"
         fiyatlar.append(fiyat)
 
         tur = max(turler, key=lambda ad: (merkezler.at[i, f"tur_{ad}"], fark[f"tur_{ad}"]))
@@ -452,7 +452,7 @@ def _harita_fig(mq, sv, platformlar):
         p = platformlar[platform]
         noktalar = p["noktalar"]
         fiyat = _gecerli_sayi(veri["fiyat"])
-        fiyat_metni = fiyat.map(lambda d: f"{fmt_sayi(d)} $" if np.isfinite(d) else "Bilinmiyor")
+        fiyat_metni = fiyat.map(lambda d: f"&#36;{fmt_sayi(d)}" if np.isfinite(d) else "Bilinmiyor")
         oyun_adi = veri["baslik"].fillna("Bilinmiyor").map(escape)
         tur_adi = veri["ana_tur"].fillna("Bilinmiyor").map(tr_tur).map(escape)
         boyut = 5 + boyut_olcegi * np.log1p(noktalar["aylik_ilgi"].to_numpy())
@@ -467,7 +467,7 @@ def _harita_fig(mq, sv, platformlar):
                 text=oyun_adi.iloc[secim].tolist(),
                 customdata=list(zip(fiyat_metni.iloc[secim], tur_adi.iloc[secim])),
                 hovertemplate=(
-                    f"<b>%{{text}}</b><br>{escape(profil['ad'])}<br>"
+                    f"<b>%{{text}}</b><br>{escape(profil['ad']).replace('$', '&#36;')}<br>"
                     f"{ETIKET['fiyat']} %{{customdata[0]}}<br>"
                     f"{ETIKET['ana_tur']} %{{customdata[1]}}<extra></extra>"
                 ),
@@ -478,10 +478,10 @@ def _harita_fig(mq, sv, platformlar):
         fig.update_layout(**{lejant: dict(x=0 if col == 1 else 0.55, y=-0.23, xanchor="left",
                                           yanchor="top", itemsizing="constant", font_size=11)})
 
-    fig.update_layout(height=690, margin=dict(b=270))
+    fig.update_layout(height=650, margin=dict(t=115, b=200))
     q_k, s_k = (platformlar[p]["k"] for p in PLATFORMLAR)
     return baslik(
-        fig, f"Haritada Meta Quest için {q_k}, Steam için {s_k} oyun tipi var",
+        fig, f"K-Means oyunları Meta Quest’te {q_k}, Steam’de {s_k} tipe ayırıyor",
         "Eksen yüzdeleri, her mağazada oyunlar arasındaki farkların ne kadarının göründüğünü belirtir.",
     )
 
@@ -512,8 +512,8 @@ def _profil_fig(platformlar):
 
     fig.update_xaxes(tickprefix="%", rangemode="tozero")
     fig.update_layout(
-        barmode="group", height=280 + 52 * sum(p["k"] for p in platformlar.values()),
-        legend=dict(orientation="h", y=-0.08), margin=dict(b=80),
+        barmode="group", height=310 + 52 * sum(p["k"] for p in platformlar.values()),
+        legend=dict(orientation="h", y=-0.08), margin=dict(t=115, b=80),
     )
     q_oran, s_oran = (platformlar[p]["profil"].loc[platformlar[p]["one_cikan"], "ilgi_orani"]
                        for p in PLATFORMLAR)
@@ -550,7 +550,7 @@ def _siluet_fig(platformlar):
             ),
         ))
     fig.update_xaxes(title_text="Oyun tipi sayısı", tickmode="array", tickvals=list(_K_ADAYLARI))
-    fig.update_yaxes(title_text="Ayrışma puanı")
+    fig.update_yaxes(title_text="Ayrışma puanı (siluet)")
     fig.update_layout(legend=dict(orientation="h"))
     q_k, s_k = (platformlar[p]["k"] for p in PLATFORMLAR)
     return baslik(
@@ -562,4 +562,8 @@ def _siluet_fig(platformlar):
 def kume_figures(mq, sv, r):
     """Oyun haritasını, pay grafiğini ve tip sayısı seçimi eğrisini döndürür."""
     platformlar = r["platformlar"]
-    return [_harita_fig(mq, sv, platformlar), _profil_fig(platformlar), _siluet_fig(platformlar)]
+    return [
+        model_etiketi(_harita_fig(mq, sv, platformlar), "K-Means kümeleme · harita eksenleri PCA (2 bileşen)"),
+        model_etiketi(_profil_fig(platformlar), "K-Means kümeleme"),
+        model_etiketi(_siluet_fig(platformlar), f"K-Means kümeleme · {min(_K_ADAYLARI)}–{max(_K_ADAYLARI)} küme denendi · ölçü: siluet puanı"),
+    ]

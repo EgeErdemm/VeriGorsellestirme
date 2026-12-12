@@ -188,6 +188,26 @@ def baslik(fig, sonuc_cumlesi, alt_baslik):
     return fig.update_layout(title_text=metin)
 
 
+def model_etiketi(fig, metin):
+    """Grafiğin en altına hangi modelle üretildiğini yazar; çizim alanının boyu değişmez."""
+    pay = 34
+    alt = (80 if fig.layout.margin.b is None else fig.layout.margin.b) + pay
+    fig.update_layout(height=(fig.layout.height or 450) + pay, margin_b=alt)
+    etiket = dict(
+        text=f"<b>Model:</b> {escape(metin)}", x=0, xref="paper", xanchor="left",
+        y=0, yref="paper", yanchor="bottom", yshift=6 - alt, showarrow=False,
+        font=dict(size=12, color="#334155"), bgcolor="#F1F5F9", borderpad=4,
+    )
+    fig.add_annotation(etiket)
+    # Düğmeler not listesini tümden değiştiriyorsa etiket kaybolmasın
+    for menu in fig.layout.updatemenus:
+        for dugme in menu.buttons:
+            for arg in dugme.args or ():
+                if isinstance(arg, dict) and "annotations" in arg:
+                    arg["annotations"] = [*arg["annotations"], etiket]
+    return fig
+
+
 def _goster(metin):
     nesne = HTML(metin)
     if get_ipython() is not None:

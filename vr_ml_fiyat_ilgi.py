@@ -24,14 +24,14 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 from sklearn.dummy import DummyRegressor
-from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import GroupKFold, cross_val_predict, cross_validate
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
-from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, tr_tur
+from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, model_etiketi, tr_tur
 
 QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
@@ -54,6 +54,7 @@ KADEMELI_CARPAN = dict(zip(KAZANC_GRUPLARI, (150, 120, 110, 100, 90, 80, 70)))
 KAZANC_SENARYOLARI = (("kazanc", "Her fiyatta 100 satış"), ("kazanc_kademeli", "Pahalı oyunda yorum oranı daha yüksek"))
 _TUM_TURLER = "Tüm türler"
 _TOHUM = 42
+_SECILEN = "Gradyan artırma (seçilen)"
 _TEKRAR = 3  # sınama bölmeleri üç farklı karıştırmayla tekrarlanır
 
 
@@ -238,19 +239,22 @@ def _platform_hesapla(veri, platform):
         for b in GroupKFold(n_splits=5, shuffle=True, random_state=_TOHUM + t).split(X, y, yayinci)
     ]
 
-    # Üç yöntem aynı bölmelerde sınanır; "mae" log1p ölçeğindedir
+    # Dört yöntem aynı bölmelerde sınanır; "mae" log1p ölçeğindedir
     kiyas = {}
     for ad, model in (
         ("Ortalama tahmini", DummyRegressor()),
         ("Doğrusal model (Ridge)", make_pipeline(StandardScaler(), Ridge())),
-        ("Ağaç modeli (gradyan artırma)", _agac()),
+        ("Rastgele orman (Random Forest)", RandomForestRegressor(
+            n_estimators=100, min_samples_leaf=5, random_state=_TOHUM, n_jobs=-1,
+        )),
+        (_SECILEN, _agac()),
     ):
         s = cross_validate(model, X, y, cv=bolmeler, scoring=("r2", "neg_mean_absolute_error"))
         kiyas[ad] = dict(
             r2=float(s["test_r2"].mean()), sapma=float(s["test_r2"].std()),
             mae=float(-s["test_neg_mean_absolute_error"].mean()),
         )
-    r2 = kiyas["Ağaç modeli (gradyan artırma)"]["r2"]
+    r2 = kiyas[_SECILEN]["r2"]
     sinama = np.sort(np.column_stack([
         cross_val_predict(_agac(q), X, y, cv=bolmeler[:5]) for q in (0.25, 0.50, 0.75)
     ]), axis=1)
@@ -880,7 +884,7 @@ def _magaza_kazanc_metni(r):
 
 
 def _kiyas_figuru(r):
-    """Grafik 7: Üç yöntemin aynı sınamadaki başarısı (R²)."""
+    """Grafik 7: Dört yöntemin aynı sınamadaki başarısı (R²)."""
     fig = go.Figure()
     for p in PLATFORMLAR:
         k = r[p]["kiyas"]
@@ -894,12 +898,16 @@ def _kiyas_figuru(r):
                           "Ortalama mutlak hata (log ölçek): %{customdata[2]}<extra></extra>",
         )
     baslik(
-        fig, f"Ağaç modeli iki mağazada da doğrusal modelden iyi tahmin ediyor (Quest {_yuzde(r[QUEST]['r2'])}, Steam {_yuzde(r[STEAM]['r2'])})",
+        fig, (
+            "Gradyan artırma iki mağazada da en iyi tahmini veriyor"
+            if all(max(r[p]["kiyas"], key=lambda ad: r[p]["kiyas"][ad]["r2"]) == _SECILEN for p in PLATFORMLAR)
+            else "Dört tahmin yöntemi aynı sınamada karşılaştırılıyor"
+        ) + f" (Quest {_yuzde(r[QUEST]['r2'])}, Steam {_yuzde(r[STEAM]['r2'])})",
         "Hiç görülmemiş yayıncıların oyunlarında log(1 + aylık ilgi) için R² · çizgi: 15 sınamadaki standart sapma",
     )
     fig.update_xaxes(title="Tahmin yöntemi")
     fig.update_yaxes(title="Açıklanan fark, log ölçekte R² (%)", zeroline=True)
-    fig.update_layout(barmode="group", bargap=0.35, height=480, legend=dict(orientation="h", y=-0.22))
+    fig.update_layout(barmode="group", bargap=0.35, height=510, margin_b=110, legend=dict(orientation="h", y=-0.22))
     return fig
 
 
@@ -907,37 +915,42 @@ def _kiyas_metni(r):
     """Yöntem karşılaştırması grafiğinin (ana mesaj, nasıl okunur, dikkat) üçlüsü."""
     cumleler = []
     for p, ad in ((QUEST, "Meta Quest’te"), (STEAM, "Steam’de")):
-        _, dogrusal, agac = r[p]["kiyas"].values()
+        _, dogrusal, orman, agac = r[p]["kiyas"].values()
         cumleler.append(
-            f"{ad} doğrusal model farkın {_yuzde(dogrusal['r2'])}, ağaç modeli <b>{_yuzde(agac['r2'])}</b> kadarını açıklıyor "
-            f"(ortalama hata {fmt_sayi(dogrusal['mae'], 2)} → {fmt_sayi(agac['mae'], 2)})."
+            f"{ad} doğrusal model farkın {_yuzde(dogrusal['r2'])}, Random Forest {_yuzde(orman['r2'])}, gradyan artırma "
+            f"<b>{_yuzde(agac['r2'])}</b> kadarını açıklıyor (ortalama mutlak hata sırasıyla {fmt_sayi(dogrusal['mae'], 2)}, "
+            f"{fmt_sayi(orman['mae'], 2)} ve {fmt_sayi(agac['mae'], 2)})."
         )
     mesaj = (
         " ".join(cumleler) + " Herkese aynı ortalamayı veren basit tahmin ise farkı açıklamıyor. "
-        "<b>Yani:</b> Etkenlerle ilgi arasındaki ilişki düz bir çizgi değil; bu yüzden yukarıdaki tahminlerde ağaç modelini kullandık."
+        "<b>Yani:</b> Etkenlerle ilgi arasındaki ilişki düz bir çizgi değil; bu yüzden yukarıdaki tahminlerde gradyan artırmayı kullandık. Random Forest’a farkı ise küçük."
     )
     okuma = (
-        "Üç yöntem aynı dört etkenle ve aynı sınama oyunlarıyla karşılaştırılır. Çubuk yükseldikçe tahmin iyileşir; "
+        "Dört yöntem aynı dört etkenle ve aynı sınama oyunlarıyla karşılaştırılır. Çubuk yükseldikçe tahmin iyileşir; "
         "%100 kusursuz tahmin, %0 ise ortalamayı söylemekten farksız demektir."
     )
     dikkat = (
         "Sınama yayıncıya göre bölündü: bir yayıncının oyunları aynı anda hem eğitimde hem sınamada yer almaz. "
+        "Tahmin edilen şey bir sınıf değil sayı olduğu için precision, recall ve ROC yerine R² ve ortalama mutlak hata kullanıldı. "
         "R² ve hata, aylık ilginin log(1 + değer) ölçeğindedir; birkaç dev oyunun tam puan sayısını bu model tutturamaz. En iyi model bile farkın yarısından azını açıklıyor; "
         "tahminler kesin sayı değil, kabaca beklenti olarak okunmalı."
     )
     return mesaj, okuma, dikkat
 
 
+_MODELSIZ = "yok · gerçek verinin özeti"
+
+
 def fiyat_ilgi_figures(mq, sv, r):
     """[etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig, kiyas_fig] figür listesini döndürür."""
     return [
-        _etki_figuru(r),
-        _ucuz_pahali_figuru(r),
-        _pazar_bolunme_figuru(r),
-        _tur_fiyat_toplam_figuru(r),
-        _olcek_figuru(r),
-        _magaza_kazanc_figuru(r),
-        _kiyas_figuru(r),
+        model_etiketi(_etki_figuru(r), "Gradyan artırma (HistGradientBoostingRegressor) · ortanca tahmini"),
+        model_etiketi(_ucuz_pahali_figuru(r), _MODELSIZ),
+        model_etiketi(_pazar_bolunme_figuru(r), _MODELSIZ),
+        model_etiketi(_tur_fiyat_toplam_figuru(r), _MODELSIZ),
+        model_etiketi(_olcek_figuru(r), _MODELSIZ),
+        model_etiketi(_magaza_kazanc_figuru(r), "yok · varsayıma dayalı senaryo"),
+        model_etiketi(_kiyas_figuru(r), "Ridge, Random Forest ve gradyan artırma · temel: ortalama tahmini"),
     ]
 
 
@@ -1135,7 +1148,7 @@ def fiyat_ilgi_hesaplayici_html(r):
     return f"""
 <div id="{kok}" style="margin:10px 0 16px;padding:14px 16px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;font:14px/1.45 Inter,'Segoe UI',sans-serif;color:#0f172a;">
   <div style="font-weight:700;font-size:15px;">Oyununuzu tarif edin, beklenen ilgiyi görün</div>
-  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;">Model fiyatı, yayıncı büyüklüğünü, çıkış yılını ve türü birlikte kullanır.</div>
+  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;"><b>Model:</b> Gradyan artırma (HistGradientBoostingRegressor). Fiyatı, yayıncı büyüklüğünü, çıkış yılını ve türü birlikte kullanır.</div>
   <div style="display:flex;flex-wrap:wrap;gap:10px;">{secimler}</div>
   <div data-s="sonuc" style="margin-top:12px;padding:12px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;"></div>
   <div style="font-size:12px;color:#475569;margin-top:8px;">Modelin tek tek oyunlar için verdiği aralıklara, sınamada gerçek oyunların {kapsama} kadarı düştü (hedef %50). Çok yeni oyunlar ilk aylarında daha fazla ilgi topladığı için son yılın tahminleri yüksektir.</div>
