@@ -7,7 +7,9 @@
 - oneri_arama_html(r) -> yazarak oyun seçilen, iki mağazada da çalışan öneri arama kutusu (HTML)
 
 Meta Quest ve Steam verileri ayrı ayrı modellenir; satır düzeyinde birleştirilmez.
-Kalite, popülerlik ve yayıncı bilgileri benzerlik vektörüne alınmaz.
+Benzerlik; Steam oyuncu etiketleri, tür, addaki kelimeler ve fiyat/iş modelinden hesaplanır.
+Quest oyunları etiketlerini Steam'deki VR sürümünden alır; eşi olmayanlarda tür kullanılır.
+Kalite, popülerlik ve yayıncı bilgileri benzerliğe alınmaz.
 """
 
 from collections import Counter
@@ -22,7 +24,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from vr_lib import FIYAT_KATMANLARI, IS_MODELLERI
+from vr_lib import FIYAT_KATMANLARI, IS_MODELLERI, load_etiketler
 from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, model_etiketi, tr_tur
 
 QUEST, STEAM = "Meta Quest", "Steam"
@@ -34,41 +36,21 @@ ONERI_K = 5
 SECMELI_N = 10
 AG_N = 20
 AG_KOMSU_K = 2
-AG_ESIK = 0.60  # ağda çizgi çizmek için en düşük benzerlik
+AG_ESIK = 0.35  # ağda çizgi çizmek için en düşük benzerlik
 RASTGELE_TEKRAR = 5
 RANDOM_STATE = 42
 
-# Sabit ve belgeli özellik bloğu ağırlıkları (toplam = 1,0; tür bloğu baskın).
-# Her blok satır bazında L2-normalize edilir, ardından sqrt(ağırlık) ile ölçeklenir;
-# böylece kosinüs benzerliğinde her bloğun katkısı bu ağırlıklarla orantılı olur.
+# Sabit ve belgeli blok ağırlıkları (toplam = 1,0). Her bloğun kendi kosinüs benzerliği bu payla toplanır.
 _BLOK_AGIRLIKLARI = {
-    "tur": 0.55,        # Tüm türlerin TF-IDF ağırlıklı vektörü (baskın blok)
-    "sayisal": 0.30,    # Sürekli, log1p + %1–%99 kırpılmış + standartlaştırılmış sayısallar
-    "kategorik": 0.15,  # Tek-sıcak fiyat katmanı, iş modeli ve mağazaya özgü ikililer
+    "etiket": 0.65,     # Steam oyuncu etiketleri (büyü, golf, ritim...), TF-IDF ağırlıklı
+    "tur": 0.20,        # Mağazanın tür listesi, TF-IDF ağırlıklı
+    "kategorik": 0.10,  # Tek-sıcak fiyat katmanı ve iş modeli
+    "ad": 0.05,         # Addaki ortak kelimeler
 }
-
-_SAYISAL_SUTUNLAR = {
-    QUEST: (
-        "fiyat", "Desc_Chars", "Screenshot_Count", "Promo_Videos_Count",
-        "ay_yasi", "Installed_Size_GB", "Headsets_Count",
-    ),
-    STEAM: (
-        "fiyat", "desc_chars", "screenshot_count", "movie_count",
-        "ay_yasi", "language_count", "dlc_count",
-    ),
-}
-
-_IKILI_SUTUNLAR = {
-    QUEST: ("mr", "horizon_plus", "Has_Free_Trial"),
-    STEAM: ("has_website",),
-}
-
-_YASAK_OZELLIKLER = frozenset({
-    "kalite", "populerlik", "aylik_populerlik", "kohort_ust25",
-    "Star_Rating", "Rating_Count", "positive_ratio", "total_reviews",
-    "positive", "negative", "yayinci", "yayinci_portfoy", "yayinci_grup",
-    "publisher_name", "publisher",
-})
+# İki oyundan biri etiketsizse etiket benzerliği yerine tür benzerliğinin bu kadarı sayılır;
+# böylece ne olduğu bilinen oyunlar, yalnız türü tutan oyunların önüne geçer.
+_ETIKETSIZ_PAY = 0.25
+_AD_DISI = frozenset("the of and vr a in to for demo free 2 3 ii".split())
 
 _IS_MODELI_TR = {
     "Ücretsiz": "Ücretsiz",
@@ -172,106 +154,44 @@ def _baslik_metni(mesaj, alt):
     )
 
 
-def _tur_matrisi(df):
-    """Tüm türlerin TF-IDF ağırlıklı, satır bazında L2-normalize vektörünü kurar."""
-    n = len(df)
-    tur_sozluk = sorted({g for lst in df["turler"] for g in lst})
-    if not tur_sozluk:
-        return np.zeros((n, 1), dtype=float)
-    g_idx = {g: idx for idx, g in enumerate(tur_sozluk)}
-    M = np.zeros((n, len(tur_sozluk)), dtype=float)
-    for row_i, lst in enumerate(df["turler"]):
-        for g in lst:
-            M[row_i, g_idx[g]] = 1.0
-    df_sayim = M.sum(axis=0)
-    idf = np.log((1.0 + n) / (1.0 + df_sayim)) + 1.0
-    G = M * idf
-    g_norm = np.linalg.norm(G, axis=1, keepdims=True)
-    return np.divide(G, g_norm, out=np.zeros_like(G), where=g_norm > 0)
+def _birim(M):
+    """Satırları L2-normalize eder; boş satır sıfır kalır."""
+    n = np.linalg.norm(M, axis=1, keepdims=True)
+    return np.divide(M, n, out=np.zeros_like(M), where=n > 0)
 
 
-def _ikili_etiket(deger):
-    if pd.isna(deger):
-        return "Bilinmiyor"
-    if isinstance(deger, (bool, np.bool_)):
-        return "1" if bool(deger) else "0"
-    if isinstance(deger, (int, float, np.integer, np.floating)):
-        if not np.isfinite(float(deger)):
-            return "Bilinmiyor"
-        return "1" if float(deger) != 0.0 else "0"
-    s = str(deger).strip().casefold()
-    if s in ("1", "true", "evet", "yes"):
-        return "1"
-    if s in ("0", "false", "hayır", "no"):
-        return "0"
-    return "Bilinmiyor"
+def _tfidf(satirlar):
+    """{terim: ağırlık} sözlüklerinden TF-IDF ağırlıklı, L2-normalize matris kurar."""
+    sozluk = {t: i for i, t in enumerate(sorted({t for s in satirlar for t in s}))}
+    M = np.zeros((len(satirlar), max(len(sozluk), 1)), dtype=float)
+    for i, satir in enumerate(satirlar):
+        for t, w in satir.items():
+            M[i, sozluk[t]] = w
+    idf = np.log((1.0 + len(satirlar)) / (1.0 + (M > 0).sum(axis=0))) + 1.0
+    return _birim(M * idf)
 
 
-def _ozellik_matrisi(platform, df, G=None):
-    """Tek platform için blok ağırlıklı, L2-normalize içerik özellik matrisini kurar."""
-    sayisal_sutunlar = _SAYISAL_SUTUNLAR[platform]
-    ikili_sutunlar = _IKILI_SUTUNLAR[platform]
-    yasak = (set(sayisal_sutunlar) | set(ikili_sutunlar)) & _YASAK_OZELLIKLER
-    if yasak:
-        raise ValueError(f"Benzerlik vektöründe yasak özellik: {yasak}")
+def _tek_sicak(seri, kategoriler):
+    degerler = seri.astype("object").fillna("Bilinmiyor").astype(str)
+    return np.column_stack([(degerler == k).to_numpy(dtype=float) for k in (*kategoriler, "Bilinmiyor")])
 
-    # 1. Tür bloğu: TF-IDF ağırlıklı çok-sıcak (satır L2-normu = 1)
-    if G is None:
-        G = _tur_matrisi(df)
 
-    # 2. İkili ve kategorik blok: tek-sıcak kodlama (satır L2-normu = 1)
-    kat_parcalar = []
-    fk_seri = df["fiyat_katmani"].astype("object").fillna("Bilinmiyor").astype(str)
-    kat_parcalar.append(
-        np.column_stack([(fk_seri == kat).to_numpy(dtype=float) for kat in (*FIYAT_KATMANLARI, "Bilinmiyor")])
-    )
-    im_seri = df["is_modeli"].astype("object").fillna("Bilinmiyor").astype(str)
-    kat_parcalar.append(
-        np.column_stack([(im_seri == kat).to_numpy(dtype=float) for kat in (*IS_MODELLERI, "Bilinmiyor")])
-    )
-    for col in ikili_sutunlar:
-        if col not in df.columns:
-            continue
-        seri = df[col].astype("object").map(_ikili_etiket)
-        kat_parcalar.append(
-            np.column_stack([(seri == kat).to_numpy(dtype=float) for kat in ("0", "1", "Bilinmiyor")])
-        )
-    K = np.hstack(kat_parcalar)
-    k_norm = np.linalg.norm(K, axis=1, keepdims=True)
-    K = np.divide(K, k_norm, out=np.zeros_like(K), where=k_norm > 0)
+def _benzerlik_matrisi(df, etiketler, kokler, S_tur):
+    """Blokların kosinüs benzerliklerini ağırlıklarıyla toplar."""
+    E = _tfidf(etiketler)
+    A = _tfidf([{w: 1.0 for w in k.split() if w not in _AD_DISI} for k in kokler])
+    K = _birim(np.hstack([
+        _tek_sicak(df["fiyat_katmani"], FIYAT_KATMANLARI), _tek_sicak(df["is_modeli"], IS_MODELLERI),
+    ]))
+    var = np.array([bool(e) for e in etiketler])
+    S_etiket = np.where(np.outer(var, var), E @ E.T, _ETIKETSIZ_PAY * S_tur)
+    w = _BLOK_AGIRLIKLARI
+    return w["etiket"] * S_etiket + w["tur"] * S_tur + w["kategorik"] * (K @ K.T) + w["ad"] * (A @ A.T)
 
-    # 3. Sürekli sayısal blok: medyan doldurma -> log1p -> %1–%99 kırpma -> z-ölçek -> satır L2-normu = 1
-    num_sutunlar = []
-    for col in sayisal_sutunlar:
-        if col not in df.columns:
-            continue
-        x = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
-        gecerli = np.isfinite(x)
-        med = float(np.median(x[gecerli])) if gecerli.any() else 0.0
-        x = np.where(gecerli, x, med)
-        x = np.log1p(np.clip(x, 0.0, None))
-        alt, ust = np.quantile(x, [0.01, 0.99])
-        if ust <= alt:
-            continue
-        x = np.clip(x, alt, ust)
-        std = float(np.std(x))
-        if std <= 1e-12:
-            continue
-        num_sutunlar.append((x - float(np.mean(x))) / std)
-    if num_sutunlar:
-        N = np.column_stack(num_sutunlar)
-        n_norm = np.linalg.norm(N, axis=1, keepdims=True)
-        N = np.divide(N, n_norm, out=np.zeros_like(N), where=n_norm > 0)
-    else:
-        N = np.zeros((len(df), 1), dtype=float)
 
-    X = np.hstack([
-        np.sqrt(_BLOK_AGIRLIKLARI["tur"]) * G,
-        np.sqrt(_BLOK_AGIRLIKLARI["kategorik"]) * K,
-        np.sqrt(_BLOK_AGIRLIKLARI["sayisal"]) * N,
-    ])
-    x_norm = np.linalg.norm(X, axis=1, keepdims=True)
-    return np.divide(X, x_norm, out=np.zeros_like(X), where=x_norm > 0)
+def _ortak_etiketler(a, b, adet=4):
+    """İki oyunda da güçlü olan Steam etiketleri."""
+    return sorted(a.keys() & b.keys(), key=lambda t: -a[t] * b[t])[:adet]
 
 
 def _en_yakin_oneriler(S, kokler, k=ONERI_K, seed=RANDOM_STATE):
@@ -504,14 +424,16 @@ def _platform_hesapla(platform, veri):
     ana_arr = df["ana_tur"].astype("object").to_numpy()
     ana_ok = pd.notna(ana_arr) & (pd.Series(ana_arr).astype(str).str.strip() != "").to_numpy()
 
-    G = _tur_matrisi(df)
-    X_birim = _ozellik_matrisi(platform, df, G=G)
-    S_ham = X_birim @ X_birim.T
+    G = _tfidf([dict.fromkeys(lst, 1.0) for lst in df["turler"]])
+    S_tur = np.clip(G @ G.T, 0.0, 1.0)
+    tum_etiketler = load_etiketler(platform)
+    kimlik = df["Meta_App_ID" if platform == QUEST else "appid"]
+    etiketler = [tum_etiketler.get(int(k), {}) for k in kimlik]
+    S_ham = _benzerlik_matrisi(df, etiketler, kokler, S_tur)
     S = np.clip(S_ham, 0.0, 1.0)
     recs, sims = _en_yakin_oneriler(S, kokler, k=ONERI_K, seed=RANDOM_STATE)
 
     # Basit temel yöntem: yalnız tür benzerliği (TF-IDF kosinüs)
-    S_tur = np.clip(G @ G.T, 0.0, 1.0)
     recs_tur, sims_tur = _en_yakin_oneriler(S_tur, kokler, k=ONERI_K, seed=RANDOM_STATE)
 
     # Değerlendirme ölçütleri (gerçek oyuncu davranışı yok -> dolaylı göstergeler)
@@ -696,6 +618,7 @@ def _platform_hesapla(platform, veri):
     return dict(
         n_toplam=int(len(veri)),
         n_aday=int(n),
+        n_etiketli=sum(map(bool, etiketler)),
         min_pop=ONERI_MIN_POP,
         k=ONERI_K,
         pop_ilk10_esik=q90,
@@ -714,6 +637,8 @@ def _platform_hesapla(platform, veri):
         tum_benzerlik=sims,
         aday_basliklar=adlar,
         aday_kokler=kokler,
+        aday_etiketler=etiketler,
+        ornek=next((i for i in _benzersiz_populer_indeksler(df, kokler, n) if etiketler[i]), 0),
         aday_turler_tr=turler_tr,
         aday_ana_tur_tr=ana_turler_tr,
         aday_fiyat_metin=[
@@ -924,13 +849,13 @@ def oneri_text(r):
     def kac(olcu, anahtar):
         return _sayi(olcu[anahtar] * ONERI_K, 1)
 
-    ornek = mq_r["secmeli"][0]
-    ornek_uc = ", ".join(o["baslik"] for o in ornek["oneriler"][:3])
+    ornek = mq_r["aday_basliklar"][mq_r["ornek"]]
+    ornek_uc = ", ".join(mq_r["aday_basliklar"][j] for j in mq_r["tum_oneriler"][mq_r["ornek"]][:3])
     mesaj1 = (
         f"Modelin önerdiği her {ONERI_K} oyundan ortalama <b>{kac(mq_o, 'ayni_ana_tur_payi')}</b> tanesi Meta Quest’te, "
         f"<b>{kac(sv_o, 'ayni_ana_tur_payi')}</b> tanesi Steam’de seçilen oyunla aynı ana türde; rastgele seçimde bu sayı "
         f"{kac(mq_o, 'rastgele_ayni_ana_tur_payi')} ve {kac(sv_o, 'rastgele_ayni_ana_tur_payi')}. "
-        f"Örneğin “{ornek['baslik']}” sevene ilk üç öneri: {ornek_uc}. "
+        f"Örneğin “{ornek}” sevene ilk üç öneri: {ornek_uc}. "
         "<b>Yani:</b> Sevdiğiniz bir oyuna benzer oyunları bulmak için iyi bir başlangıç listesi verir."
     )
     okuma1 = (
@@ -945,6 +870,8 @@ def oneri_text(r):
         f"{kac(sv_o, 'temel_ayni_ana_tur_payi')}), aynı yayıncıyı ise daha seyrek bulur "
         f"(1.000 öneride {_sayi(mq_o['temel_ayni_yayinci_payi'] * 1000, 0)} ve "
         f"{_sayi(sv_o['temel_ayni_yayinci_payi'] * 1000, 0)}). "
+        f"Quest’teki {fmt_sayi(mq_r['n_aday'], 0)} oyunun {fmt_sayi(mq_r['n_etiketli'], 0)} tanesi Steam’deki sürümüyle eşleşti; "
+        "ayrıntılı etiketi olmayan diğerlerinde öneri türe dayanır ve daha kabadır. "
         f"Oyuncuların önerileri beğenip beğenmediği ölçülmedi; {STEAM_NOTU}"
     )
 
@@ -960,10 +887,10 @@ def oneri_text(r):
         parcalar.append(parca + ".")
     mesaj2 = (
         " ".join(parcalar)
-        + " <b>Yani:</b> Bağlı oyunlar mağaza sayfasında birbirine yakın duran rakipler, gri oyunlar ise bu grupta kendine özgü kalanlardır."
+        + " <b>Yani:</b> Bağlı oyunlar benzer oynanış sunan rakipler, gri oyunlar ise bu grupta kendine özgü kalanlardır."
     )
     okuma2 = (
-        "Her nokta bir oyun. Aralarında çizgi olan oyunlar tür, fiyat ve mağaza sayfası bakımından birbirine benzer. "
+        "Her nokta bir oyun. Aralarında çizgi olan oyunlar oyuncu etiketleri, tür ve fiyat bakımından birbirine benzer. "
         "Mağazayı üstteki düğmelerle değiştirin."
     )
     dikkat2 = (
@@ -993,13 +920,14 @@ def _arama_verisi(r):
                 [t_idx[t] for t in pr["aday_turler_tr"][i]],
                 [int(j) for j in pr["tum_oneriler"][i]],
                 [round(float(v), 3) for v in pr["tum_benzerlik"][i]],
+                int(bool(pr["aday_etiketler"][i])),
+                [_ortak_etiketler(pr["aday_etiketler"][i], pr["aday_etiketler"][j]) for j in pr["tum_oneriler"][i]],
             ])
-        ilk = pr["secmeli"][0]["indeks"] if pr["secmeli"] else 0
         veri[platform] = dict(
             renk=PLATFORM_RENK[platform],
             turler=tur_sozluk,
             oyunlar=oyunlar,
-            ilk=int(ilk),
+            ilk=int(pr["ornek"]),
         )
     return veri
 
@@ -1038,7 +966,7 @@ def oneri_arama_html(r):
     #{kok_id} .vo-not {{font-size:12px;color:#475569;margin-top:3px;}}
   </style>
   <div style="font-weight:700;font-size:15px;margin-bottom:2px;">Sevdiğiniz oyunu yazın, benzerlerini görün</div>
-  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;"><b>Model:</b> en yakın komşular (k-NN), kosinüs benzerliği (tür, fiyat, iş modeli, vitrin, oyun yaşı). Aranabilen oyunlar: en az {ONERI_MIN_POP} puan/yorumlu aday havuzu ({escape(havuz)}).</div>
+  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;"><b>Model:</b> en yakın komşular (k-NN), kosinüs benzerliği (Steam oyuncu etiketleri, tür, fiyat, iş modeli, oyun adı). Aranabilen oyunlar: en az {ONERI_MIN_POP} puan/yorumlu aday havuzu ({escape(havuz)}).</div>
   <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
     <div role="group" aria-label="Mağaza" style="display:flex;gap:6px;">
       <button type="button" class="vo-btn" data-p="" aria-pressed="true">İkisi de</button>
@@ -1047,7 +975,7 @@ def oneri_arama_html(r):
     </div>
     <div style="position:relative;flex:1 1 260px;min-width:200px;">
       <input type="text" class="vo-girdi" autocomplete="off" spellcheck="false" aria-label="Oyun adı"
-             placeholder="Oyun adı yazın (ör. Beat Saber, Gorilla Tag, Spiritfarer)..."
+             placeholder="Oyun adı yazın (ör. Beat Saber, Waltz of the Wizard, Spiritfarer)..."
              style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font:14px/1.3 inherit;background:#fff;color:#0f172a;outline:none;">
       <div class="vo-liste" role="listbox" style="display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 8px 20px rgba(15,23,42,0.12);z-index:999;max-height:280px;overflow-y:auto;"></div>
     </div>
@@ -1130,12 +1058,14 @@ def oneri_arama_html(r):
       `<span class="vo-rozet" style="background:${{renk}}">${{kacis(p)}}</span>` +
       `<b style="font-size:15px;">${{kacis(o[0])}}</b></div>` +
       `<div class="vo-not">${{kacis(o[2])}} · Ana tür: ${{kacis(V.turler[o[3]])}} · ` +
-      `Türler: ${{kacis(turler.length ? turler.join(", ") : "Belirtilmemiş")}} · ${{sayi(o[1])}} puan/yorum</div>`;
+      `Türler: ${{kacis(turler.length ? turler.join(", ") : "Belirtilmemiş")}} · ${{sayi(o[1])}} puan/yorum</div>` +
+      (o[7] ? "" : `<div class="vo-not" style="color:#b45309;">Bu oyunun ayrıntılı Steam etiketi yok; öneriler yalnız tür, fiyat ve ada bakıyor, daha kaba olabilir.</div>`);
     const satirlar = o[5].map((j, s) => {{
       const r = V.oyunlar[j];
       const sim = o[6][s];
       const ortak = r[4].filter((t) => o[4].includes(t)).map((t) => V.turler[t]);
-      const ortakMetin = ortak.length ? "Ortak türler: " + ortak.join(", ") : "Ortak tür yok (fiyat/vitrin yakın)";
+      const ortakMetin = o[8][s].length ? "Ortak etiketler: " + o[8][s].join(", ")
+        : ortak.length ? "Ortak türler: " + ortak.join(", ") : "Ortak tür yok";
       const genislik = Math.max(0, Math.min(1, sim)) * 100;
       const opak = s === 0 ? 1 : 0.6;
       return `<div class="vo-satir">` +
@@ -1148,7 +1078,7 @@ def oneri_arama_html(r):
     }}).join("");
     sonuc.innerHTML =
       `<div style="font-size:12.5px;color:#475569;margin-bottom:2px;">${{kacis(o[0])}} sevene ${{p === "Meta Quest" ? "Meta Quest’te" : "Steam’de"}} en yakın ${{o[5].length}} oyun ` +
-      `(benzerlik: 0 = farklı, 1 = ölçülen özelliklerde aynı; aynı oyunun başka sürümleri hariç). Bir öneriye tıklayınca onun önerileri açılır.</div>` + satirlar;
+      `(benzerlik: 0 = farklı, 1 = aynı; aynı oyunun başka sürümleri hariç). Bir öneriye tıklayınca onun önerileri açılır.</div>` + satirlar;
   }}
 
   function sec(k) {{

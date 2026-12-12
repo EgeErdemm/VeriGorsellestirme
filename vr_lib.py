@@ -49,6 +49,7 @@ IS_MODELLERI = ("Ücretsiz", "Ücretsiz+IAP", "Ücretli", "Ücretli+IAP-DLC")
 _MQ_FILE = Path("MetaQuest_VR_Games_2026.csv")
 _SV_FILE = Path("data/steam/SteamVR_Games_2026.csv")
 _SG_FILE = Path("data/steam_genel/SteamGenel_Games_2026.csv")
+_ETIKET_FILE = Path("data/etiketler/Oyun_Etiketleri_2026.csv")
 STEAM = "Steam"
 _MQ_REFERENCE = pd.Timestamp("2026-11-24")
 _SV_REFERENCE = pd.Timestamp("2026-11-27")
@@ -120,6 +121,16 @@ def _ortak(veri, referans, ek_satin_alma):
     esik = aylik.groupby(veri["cikis_yili"]).transform("quantile", q=0.75)
     veri["kohort_ust25"] = aylik.gt(esik).where(aylik.notna() & esik.notna())
     return veri
+
+
+def load_etiketler(platform):
+    """{oyun kimliği: {Steam oyuncu etiketi: 0–1 ağırlık}} sözlüğü (ML-1 için)."""
+    veri = pd.read_csv(_find_csv(_ETIKET_FILE))
+    veri = veri[veri["magaza"] == platform]
+    return {
+        int(kimlik): {ad: float(w) for ad, w in (parca.rsplit(":", 1) for parca in metin.split("|"))}
+        for kimlik, metin in zip(veri["kimlik"], veri["etiketler"])
+    }
 
 
 def load_data(steam="genel"):
@@ -199,11 +210,11 @@ def clean_report(mq, sv):
         "sayıldı ve 1, 2–3, 4–9 veya 10 ve üzeri oyun olarak gruplandı. "
         f"{steam}’de bu sayı 2.000 oyunluk örneklemdeki oyun sayısıdır, yayıncının tüm kataloğu değildir.",
         f"Eksik değerler: fiyatı bilinmeyen oyunlar (Meta Quest’te {mq['fiyat'].isna().sum()}, {steam}{ek} "
-        f"{sv['fiyat'].isna().sum()}) tahmin edilmedi, fiyat kullanan grafiklere ve ML-2’ye alınmadı. ML-1’de eksik sayılar "
-        "ortanca ile dolduruldu, eksik kategoriler “Bilinmiyor” sayıldı.",
+        f"{sv['fiyat'].isna().sum()}) tahmin edilmedi, fiyat kullanan grafiklere ve ML-2’ye alınmadı. ML-1’de eksik "
+        "fiyat ve iş modeli “Bilinmiyor” sayıldı; ayrıntılı etiketi olmayan oyunlarda tür benzerliği kullanıldı.",
         "Aykırı değerler: çok popüler oyunlar gerçek olduğu için silinmedi. Etkileri ortanca, log(1 + değer) dönüşümü "
-        "ve log eksenle azaltıldı; ML-1’de sayısal özellikler %1–%99 aralığına kırpıldı.",
-        "Kodlama ve ölçekleme: ML-1’de türler TF-IDF, kategoriler tek-sıcak (one-hot) kodlandı, sayılar standartlaştırıldı. "
+        "ve log eksenle azaltıldı.",
+        "Kodlama ve ölçekleme: ML-1’de oyuncu etiketleri, türler ve addaki kelimeler TF-IDF, fiyat katmanı ve iş modeli tek-sıcak (one-hot) kodlandı. "
         "ML-2’de türler 0/1 sütunlarına çevrildi; doğrusal modelde bütün sütunlar standartlaştırıldı.",
     ]
     sutunlar = (*COMMON_COLUMNS, "vr_tipi", "mr", "horizon_plus")
