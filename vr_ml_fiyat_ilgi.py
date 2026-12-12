@@ -5,8 +5,8 @@ Etkenler: liste fiyatı, yayıncı büyüklüğü, çıkış yılı ve oyunun b�
 İşlevler:
 - fiyat_ilgi_compute(mq, sv) -> çapraz doğrulama, etki eğrileri, tahmin ızgarası,
   pazar bölünmesi (toplam vs oyun başına ilgi), tür×fiyat toplam ilgisi, yapım ölçeği ve mağaza kazancı
-- fiyat_ilgi_figures(mq, sv, r) -> [etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig]
-- fiyat_ilgi_text(r) -> altı grafik için (mesaj, okuma, dikkat) üçlüleri
+- fiyat_ilgi_figures(mq, sv, r) -> [etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig, kiyas_fig]
+- fiyat_ilgi_text(r) -> yedi grafik için (mesaj, okuma, dikkat) üçlüleri
 - fiyat_ilgi_hesaplayici_html(r) -> dört seçimle beklenen ilgiyi gösteren tahmin aracı (HTML)
 
 Meta Quest ve Steam ayrı ayrı modellenir. Satış adedi bulunmadığından hedef, satışın dolaylı
@@ -23,8 +23,12 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor
-from sklearn.model_selection import GroupKFold, cross_val_predict, cross_val_score
+from sklearn.linear_model import Ridge
+from sklearn.model_selection import GroupKFold, cross_val_predict, cross_validate
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
 from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, tr_tur
@@ -200,7 +204,7 @@ def _pazar_ve_nedenler(veri, platform):
     # Fiyatın yapım ölçeği ve görünürlükle ilişkisi (% oranları, 0–100 ölçeğinde)
     if platform == QUEST:
         gostergeler = [
-            ("Büyük yapım (≥2 GB)", lambda d: float(d["Installed_Size_GB"].ge(2.0).mean() * 100)),
+            ("Büyük yapım (≥2 GB)", lambda d: float(d["Installed_Size_GB"].dropna().ge(2.0).mean() * 100)),
             ("Uygulama içi satın alma", lambda d: float(d["Has_IAP"].astype("boolean").fillna(False).mean() * 100)),
             ("Horizon+ vitrini", lambda d: float(d["In_Horizon_Plus"].astype("boolean").fillna(False).mean() * 100)),
             ("İndirim geçmişi", lambda d: float(d["Has_Sale_History"].astype("boolean").fillna(False).mean() * 100)),
@@ -234,7 +238,19 @@ def _platform_hesapla(veri, platform):
         for b in GroupKFold(n_splits=5, shuffle=True, random_state=_TOHUM + t).split(X, y, yayinci)
     ]
 
-    r2 = float(cross_val_score(_agac(), X, y, cv=bolmeler, scoring="r2").mean())
+    # Üç yöntem aynı bölmelerde sınanır; "mae" log1p ölçeğindedir
+    kiyas = {}
+    for ad, model in (
+        ("Ortalama tahmini", DummyRegressor()),
+        ("Doğrusal model (Ridge)", make_pipeline(StandardScaler(), Ridge())),
+        ("Ağaç modeli (gradyan artırma)", _agac()),
+    ):
+        s = cross_validate(model, X, y, cv=bolmeler, scoring=("r2", "neg_mean_absolute_error"))
+        kiyas[ad] = dict(
+            r2=float(s["test_r2"].mean()), sapma=float(s["test_r2"].std()),
+            mae=float(-s["test_neg_mean_absolute_error"].mean()),
+        )
+    r2 = kiyas["Ağaç modeli (gradyan artırma)"]["r2"]
     sinama = np.sort(np.column_stack([
         cross_val_predict(_agac(q), X, y, cv=bolmeler[:5]) for q in (0.25, 0.50, 0.75)
     ]), axis=1)
@@ -310,7 +326,7 @@ def _platform_hesapla(veri, platform):
 
     pazar, tur_fiyat, olcek = _pazar_ve_nedenler(veri, platform)
     return dict(
-        n=len(y), turler=turler, yillar=yillar, etki=etki, bant=bant, r2=r2,
+        n=len(y), turler=turler, yillar=yillar, etki=etki, bant=bant, r2=r2, kiyas=kiyas,
         kazanc=_magaza_kazanci(veri, dict.fromkeys(KAZANC_GRUPLARI, SATIS_CARPANI)),
         kazanc_kademeli=_magaza_kazanci(veri, KADEMELI_CARPAN),
         kapsama=kapsama, izgara=izgara, benzer=benzer,
@@ -533,7 +549,7 @@ def _pazar_bolunme_figuru(r):
         ) * 1.18
 
     ana_baslik = {
-        "ucretli": "Ucuz oyunlar çok kalabalık: toplam ilgiyi bölüştükleri için oyun başına düşük kalıyorlar",
+        "ucretli": "Ucuz oyunlar çok kalabalık: toplam ilgi daha fazla oyuna dağılıyor",
         "tumu": "Ücretsiz oyunlar dahil edilince Meta Quest’te toplam ilginin %80’i ücretsizde toplanıyor",
     }
     alt_baslik = "Gri çubuk: fiyattaki oyunların payı · Renkli çubuk: toplam aylık ilginin payı"
@@ -625,7 +641,7 @@ def _tur_fiyat_toplam_figuru(r):
             ), row=1, col=col)
 
     ana_baslik = {
-        "toplam": "Oyun sayısından bağımsız toplam ilgi: Steam’de <$10, Quest’te $10–20 önde",
+        "toplam": "Toplam aylık ilgi: Steam’de <$10, Quest’te $10–20 önde",
         "medyan": "Oyun başına ortancaya geçince tablo tersine dönüyor: en yüksek değerler $20+ bandında",
     }
     alt_baslik = "En çok toplam ilgi çeken 8 tür · çok türlü oyunların ilgisi türleri arasında eşit bölüştürüldü"
@@ -762,7 +778,7 @@ def _magaza_kazanc_figuru(r):
 
     def ust_yazi(anahtar):
         en_iyi = {p: max(r[p][anahtar]["gruplar"].items(), key=lambda g: g[1]["kazanc"])[0] for p in PLATFORMLAR}
-        ana = f"Mağazaya en çok kazandıran fiyat: Quest’te {en_iyi[QUEST]}, Steam’de {en_iyi[STEAM]}"
+        ana = f"Senaryo: mağazaya en çok kazandıran fiyat Quest’te {en_iyi[QUEST]}, Steam’de {en_iyi[STEAM]}"
         if anahtar == "kazanc":
             varsayim = f"Varsayım: her fiyatta 1 puan/yorum = {SATIS_CARPANI} satış"
         else:
@@ -826,9 +842,9 @@ def _magaza_kazanc_metni(r):
     q, s = (r[p]["kazanc"]["gruplar"] for p in PLATFORMLAR)
     enler = [max(g, key=lambda x: g[x]["satis"]) == ucuz_ad for g in (q, s)]
     yani = {
-        (False, True): f"{ucuz_ad} oyunları öne çıkarmak Steam’de satış adedini büyütmeye yarayabilir ama geliri az artırır; "
+        (False, True): f"{ucuz_ad} oyunların bu senaryoda Steam’de satış adedindeki payı büyük, kazançtaki payı küçük; "
                        "Quest’te ise ucuz oyunlar ne satışta ne kazançta önde.",
-    }.get(tuple(enler), f"{ucuz_ad} oyunlarda satış payı kazanç payından yüksek; öne çıkarmak gelirden çok satış adedine yarar.")
+    }.get(tuple(enler), f"{ucuz_ad} oyunlarda satış payı kazanç payından yüksek.")
     # İkinci senaryo: sıralama ve $5 payı ne kadar değişiyor?
     degisim = []
     for p, ad in ((QUEST, "Quest’te"), (STEAM, "Steam’de")):
@@ -863,8 +879,57 @@ def _magaza_kazanc_metni(r):
     return " ".join(cumleler) + gercekci + " <b>Yani:</b> " + yani, okuma, dikkat
 
 
+def _kiyas_figuru(r):
+    """Grafik 7: Üç yöntemin aynı sınamadaki başarısı (R²)."""
+    fig = go.Figure()
+    for p in PLATFORMLAR:
+        k = r[p]["kiyas"]
+        fig.add_bar(
+            name=p, x=list(k), y=[100 * v["r2"] for v in k.values()], marker_color=PLATFORM_RENK[p],
+            error_y=dict(type="data", array=[100 * v["sapma"] for v in k.values()], color="#475569", thickness=1.5),
+            customdata=[[fmt_sayi(100 * v["r2"], 1), fmt_sayi(100 * v["sapma"], 1), fmt_sayi(v["mae"], 2)] for v in k.values()],
+            text=["" if abs(v["r2"]) < 0.02 else f"<b>{_yuzde(v['r2'])}</b>" for v in k.values()],
+            textposition="inside", insidetextanchor="middle", textfont=dict(size=15),
+            hovertemplate=f"<b>%{{x}}</b> · {p}<br>Açıklanan fark (R²): %%{{customdata[0]}} ± %{{customdata[1]}}<br>"
+                          "Ortalama mutlak hata (log ölçek): %{customdata[2]}<extra></extra>",
+        )
+    baslik(
+        fig, f"Ağaç modeli iki mağazada da doğrusal modelden iyi tahmin ediyor (Quest {_yuzde(r[QUEST]['r2'])}, Steam {_yuzde(r[STEAM]['r2'])})",
+        "Hiç görülmemiş yayıncıların oyunlarında log(1 + aylık ilgi) için R² · çizgi: 15 sınamadaki standart sapma",
+    )
+    fig.update_xaxes(title="Tahmin yöntemi")
+    fig.update_yaxes(title="Açıklanan fark, log ölçekte R² (%)", zeroline=True)
+    fig.update_layout(barmode="group", bargap=0.35, height=480, legend=dict(orientation="h", y=-0.22))
+    return fig
+
+
+def _kiyas_metni(r):
+    """Yöntem karşılaştırması grafiğinin (ana mesaj, nasıl okunur, dikkat) üçlüsü."""
+    cumleler = []
+    for p, ad in ((QUEST, "Meta Quest’te"), (STEAM, "Steam’de")):
+        _, dogrusal, agac = r[p]["kiyas"].values()
+        cumleler.append(
+            f"{ad} doğrusal model farkın {_yuzde(dogrusal['r2'])}, ağaç modeli <b>{_yuzde(agac['r2'])}</b> kadarını açıklıyor "
+            f"(ortalama hata {fmt_sayi(dogrusal['mae'], 2)} → {fmt_sayi(agac['mae'], 2)})."
+        )
+    mesaj = (
+        " ".join(cumleler) + " Herkese aynı ortalamayı veren basit tahmin ise farkı açıklamıyor. "
+        "<b>Yani:</b> Etkenlerle ilgi arasındaki ilişki düz bir çizgi değil; bu yüzden yukarıdaki tahminlerde ağaç modelini kullandık."
+    )
+    okuma = (
+        "Üç yöntem aynı dört etkenle ve aynı sınama oyunlarıyla karşılaştırılır. Çubuk yükseldikçe tahmin iyileşir; "
+        "%100 kusursuz tahmin, %0 ise ortalamayı söylemekten farksız demektir."
+    )
+    dikkat = (
+        "Sınama yayıncıya göre bölündü: bir yayıncının oyunları aynı anda hem eğitimde hem sınamada yer almaz. "
+        "R² ve hata, aylık ilginin log(1 + değer) ölçeğindedir; birkaç dev oyunun tam puan sayısını bu model tutturamaz. En iyi model bile farkın yarısından azını açıklıyor; "
+        "tahminler kesin sayı değil, kabaca beklenti olarak okunmalı."
+    )
+    return mesaj, okuma, dikkat
+
+
 def fiyat_ilgi_figures(mq, sv, r):
-    """[etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig] figür listesini döndürür."""
+    """[etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig, kiyas_fig] figür listesini döndürür."""
     return [
         _etki_figuru(r),
         _ucuz_pahali_figuru(r),
@@ -872,6 +937,7 @@ def fiyat_ilgi_figures(mq, sv, r):
         _tur_fiyat_toplam_figuru(r),
         _olcek_figuru(r),
         _magaza_kazanc_figuru(r),
+        _kiyas_figuru(r),
     ]
 
 
@@ -914,7 +980,7 @@ def _ucuz_pahali_metni(r):
 
 
 def fiyat_ilgi_text(r):
-    """Altı grafik için (ana mesaj, nasıl okunur, dikkat) üçlülerini döndürür."""
+    """Yedi grafik için (ana mesaj, nasıl okunur, dikkat) üçlülerini döndürür."""
     q, s = r[QUEST], r[STEAM]
 
     def deger(p, etken, ad):
@@ -938,9 +1004,10 @@ def fiyat_ilgi_text(r):
     )
     dikkat_2 = (
         "Bunlar neden-sonuç değildir: fiyatı yükseltmenin ilgiyi artıracağı anlamına gelmez, büyük yapımlar zaten pahalı çıkar. "
-        f"Dört etken, hiç görülmemiş yayıncıların oyunlarında ilgideki farkın Quest’te {_yuzde(q['r2'])}, Steam’de {_yuzde(s['r2'])} "
+        f"Dört etken, hiç görülmemiş yayıncıların oyunlarında log ölçekteki ilgi farkının Quest’te {_yuzde(q['r2'])}, Steam’de {_yuzde(s['r2'])} "
         "kadarını açıklıyor; gerisi bu bilgilerin dışında. "
         "Yeni oyunlar ilk aylarında daha çok puan ve yorum topladığı için son yıllar yüksek görünür. "
+        "Yayıncı büyüklüğü 2026’daki oyun sayısıdır; oyun çıktığında yayıncı daha küçük olabilir. "
         "Steam verisi tüm mağaza değil, en görünür dilimden rastgele seçilen 2.000 VR dışı oyundur."
     )
     def _pazar_satir(p, mod, katman):
@@ -959,10 +1026,10 @@ def fiyat_ilgi_text(r):
         f"<b>%{fmt_sayi(s_u10['oyun_payi'], 0)}</b>’i yığıldığı için ilgi çok fazla oyuna bölünüyor ve oyun başına "
         f"ortanca {fmt_sayi(s_u10['medyan_ilgi'], 1)} yoruma düşüyor ($20+’da oyun payı %{fmt_sayi(s_u20p['oyun_payi'], 0)}, "
         f"ilgi payı %{fmt_sayi(s_u20p['ilgi_payi'], 0)}). Meta Quest’te ise buna bir de <b>ücretsiz oyun baskısı</b> ekleniyor: "
-        f"tüm mağaza ilgisinin <b>%{fmt_sayi(q_ucr['ilgi_payi'], 0)}</b>’i ücretsiz oyunlara aktığı için ücretlide en büyük "
+        f"verideki toplam ilginin <b>%{fmt_sayi(q_ucr['ilgi_payi'], 0)}</b>’i ücretsiz oyunlarda; ücretlide en büyük "
         f"pasta $10–20 katmanında (%{fmt_sayi(q_u20['ilgi_payi'], 0)}); <$10’daki oyunların %{fmt_sayi(q_u10['oyun_payi'], 0)}’i "
         f"toplam ilginin yalnız %{fmt_sayi(q_u10['ilgi_payi'], 0)} kadarını bölüşüyor. "
-        "<b>Yani:</b> Fiyat arttıkça oyun başına ilginin yükselmesinin ilk sebebi, ucuz bantta çok daha fazla oyunun aynı pastayı paylaşmasıdır."
+        "<b>Yani:</b> Ucuz bantta toplam ilgi yüksek olsa da çok daha fazla oyuna dağılıyor; bu, oyun başına ilginin düşük görünmesiyle uyumlu."
     )
     okuma_3 = (
         "Her fiyat katmanında gri çubuk oyun sayısının payını, renkli çubuk toplam aylık ilginin payını gösterir. "
@@ -988,7 +1055,7 @@ def fiyat_ilgi_text(r):
     s_m_tur, s_m_kat, s_m_val, _ = _en_buyuk_hucre(STEAM, "medyan")
 
     mesaj_4 = (
-        f"Oyun sayısından bağımsız toplam aylık ilgiye bakınca tablo değişiyor: en büyük toplam ilgi "
+        f"Oyun başına değil toplam aylık ilgiye bakınca tablo değişiyor: en büyük toplam ilgi "
         f"Meta Quest’te <b>{q_t_tur} · {q_t_kat}</b> ({fmt_sayi(q_t_val, 0)} puan/ay, {fmt_sayi(q_t_n, 0)} oyun), "
         f"Steam’de <b>{s_t_tur} · {s_t_kat}</b> ({fmt_sayi(s_t_val, 0)} yorum/ay, {fmt_sayi(s_t_n, 0)} oyun) hücresinde. "
         f"Oysa oyun başına ortancaya geçince zirve Meta Quest’te <b>{q_m_tur} · {q_m_kat}</b> ({fmt_sayi(q_m_val, 1)}), "
@@ -1007,7 +1074,7 @@ def fiyat_ilgi_text(r):
         return next(s["degerler"][katman] for s in r[p]["olcek"] if s["etiket"] == etiket)
 
     mesaj_5 = (
-        f"İlgi bölünmesi tek sebep değil: pahalı oyunlarla ucuz oyunlar aynı kalibrede ürünler değil. "
+        f"Fark yalnız oyun kalabalığıyla açıklanmıyor: pahalı oyunlarla ucuz oyunlar aynı kalibrede ürünler değil. "
         f"Meta Quest’te 2 GB üzeri büyük yapımların payı <$10’da <b>%{fmt_sayi(_olcek_val(QUEST, 'Büyük yapım (≥2 GB)', '<$10'), 0)}</b> "
         f"iken $20+’da <b>%{fmt_sayi(_olcek_val(QUEST, 'Büyük yapım (≥2 GB)', '$20+'), 0)}</b> düzeyine çıkıyor; Horizon+ vitrinine girme "
         f"ve indirim geçmişi de üst katmanda belirgin biçimde yüksek. Buna karşılık 10 puana bile ulaşamayan küçük projeler "
@@ -1015,13 +1082,14 @@ def fiyat_ilgi_text(r):
         f"<b>%{fmt_sayi(_olcek_val(QUEST, '<10 puanlı küçük oyun', '$20+'), 0)}</b>. "
         f"Steam’de de $20+ oyunlarda DLC (%{fmt_sayi(_olcek_val(STEAM, 'DLC (ek paket) var', '<$10'), 0)} → "
         f"%{fmt_sayi(_olcek_val(STEAM, 'DLC (ek paket) var', '$20+'), 0)}), çoklu video ve büyük yayıncı payı 2–3 kat daha yüksek. "
-        "<b>Yani:</b> Pahalı fiyat ilgiyi yaratmıyor; büyük bütçeli, çok tanıtılan ve sonradan indirime giren yapımlar yüksek liste fiyatıyla çıktığı için fiyat yüksek ilgiyle birlikte görünüyor."
+        "<b>Yani:</b> Bu tablo yüksek fiyatın ilgiyi artırdığını göstermez; büyük bütçeli, çok tanıtılan ve sonradan indirime giren yapımlar yüksek liste fiyatıyla çıktığı için fiyat yüksek ilgiyle birlikte görünüyor."
     )
     okuma_5 = (
         "Her satır bir yapım ölçeği veya görünürlük göstergesini, üç çubuk ise <$10, $10–20 ve $20+ fiyat katmanlarındaki oranını (%) gösterir. "
         "Çubuklar aşağıdan yukarıya değil, fiyattan fiyata nasıl açıldığına göre okunur."
     )
     dikkat_5 = (
+        "Büyük yapım oranı, kurulum boyutu bilinen oyunlar üzerinden hesaplandı. "
         "Verideki fiyat, indirim öncesi liste fiyatıdır. Pahalı oyunlar daha sık indirime girdiği için oyuncuların bir bölümü bu büyük yapımları aslında daha düşük fiyattan satın alır."
     )
     return [
@@ -1031,6 +1099,7 @@ def fiyat_ilgi_text(r):
         (mesaj_4, okuma_4, dikkat_4),
         (mesaj_5, okuma_5, dikkat_5),
         _magaza_kazanc_metni(r),
+        _kiyas_metni(r),
     ]
 
 
@@ -1069,7 +1138,7 @@ def fiyat_ilgi_hesaplayici_html(r):
   <div style="font-size:12.5px;color:#475569;margin-bottom:10px;">Model fiyatı, yayıncı büyüklüğünü, çıkış yılını ve türü birlikte kullanır.</div>
   <div style="display:flex;flex-wrap:wrap;gap:10px;">{secimler}</div>
   <div data-s="sonuc" style="margin-top:12px;padding:12px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;"></div>
-  <div style="font-size:12px;color:#475569;margin-top:8px;">Sınamada gerçek oyunların {kapsama} kadarı verilen aralığa düştü (hedef %50). Çok yeni oyunlar ilk aylarında daha fazla ilgi topladığı için son yılın tahminleri yüksektir.</div>
+  <div style="font-size:12px;color:#475569;margin-top:8px;">Modelin tek tek oyunlar için verdiği aralıklara, sınamada gerçek oyunların {kapsama} kadarı düştü (hedef %50). Çok yeni oyunlar ilk aylarında daha fazla ilgi topladığı için son yılın tahminleri yüksektir.</div>
 </div>
 <script>
 (function() {{
@@ -1095,13 +1164,15 @@ def fiyat_ilgi_hesaplayici_html(r):
     const m = V[MAGAZA[el("magaza").value]];
     const i = (Number(el("yayinci").value) * m.yillar.length + Number(el("yil").value)) * NF + Number(el("fiyat").value);
     const t = Number(el("tur").value), d = m.izgara[t][i], n = m.benzer[t][i];
-    const uyari = n < 10
+    const uyari = n === 0
+      ? '<span style="color:#b45309;font-weight:600;">Verimizde buna benzer oyun yok; bu sayı yalnız kaba bir tahmin.</span>'
+      : n < 10
       ? '<span style="color:#b45309;font-weight:600;">Verimizde buna benzer yalnız ' + n + ' oyun var; tahmine az güvenin.</span>'
       : 'Verimizde buna benzer ' + sayi(n) + ' oyun var.';
     el("sonuc").innerHTML =
       '<div style="font-size:12.5px;color:#475569;">Beklenen tipik ilgi</div>' +
       '<div style="font-size:26px;font-weight:700;color:' + m.renk + ';">ayda ' + sayi(d[1]) + ' ' + m.birim + '</div>' +
-      '<div>Benzer oyunların yaklaşık yarısı şu aralıkta: <b>' + sayi(d[0]) + ' – ' + sayi(d[2]) + '</b></div>' +
+      (n ? '<div>Modelin beklediği orta aralık: <b>' + sayi(d[0]) + ' – ' + sayi(d[2]) + '</b></div>' : '') +
       '<div style="font-size:12.5px;color:#475569;margin-top:4px;">' + uyari + ' (aynı tür ve yayıncı grubu, ±1 yıl, ±$5)</div>';
   }}
   el("fiyat").value = {FIYATLAR.index(20)};

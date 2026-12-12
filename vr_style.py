@@ -258,7 +258,7 @@ def show_source_cards(mq, sv):
             "Steam Store aramasının varsayılan sıralamasında öne çıkan dilimden rastgele "
             "sayfalar seçildi. Oyun bilgileri Store Browse’dan, ABD fiyatları ağırlıklı "
             "olarak appdetails üzerinden alındı. "
-            '<a href="data/steam_genel/README_steam_genel.md">Örneklem tasarımı</a>.',
+            '<a href="https://github.com/EgeErdemm/VeriGorsellestirme/blob/main/data/steam_genel/README_steam_genel.md">Örneklem tasarımı</a>.',
         ),
     )
     kartlar = []

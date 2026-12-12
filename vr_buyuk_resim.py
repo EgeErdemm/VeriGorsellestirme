@@ -449,12 +449,12 @@ def _treemap_text(r):
             if mq_tur["pay"] >= sv_tur["pay"] + 15:
                 yani = (
                     "VR mağazasında ilgi tek bir baskın türde çok daha keskin yoğunlaşırken, "
-                    "genel PC pazarında türler arasında daha dengeli dağılıyor; kutulara tıklayıp "
+                    "Steam örnekleminde türler arasında daha dengeli dağılıyor; kutulara tıklayıp "
                     "tür içindeki kaliteli oyunları karşılaştırabilirsiniz."
                 )
             else:
                 yani = (
-                    "Hem VR mağazasında hem genel PC pazarında ilgi baskın türde ve onun en popüler "
+                    "Hem VR mağazasında hem Steam örnekleminde ilgi baskın türde ve onun en popüler "
                     "birkaç oyununda yoğunlaşıyor; tür içindeki kaliteli oyunları karşılaştırmak için kutulara yakından bakın."
                 )
         else:
@@ -464,7 +464,7 @@ def _treemap_text(r):
                 f"(<b>%{_sayi(sv_tur['pay'], 1)}</b>) türünde toplanıyor."
             )
             yani = (
-                "VR mağazası ile genel PC pazarının ilgi odağı farklı türlerde yoğunlaşıyor; "
+                "VR mağazası ile Steam örnekleminin ilgi odağı farklı türlerde yoğunlaşıyor; "
                 "her iki tarafta da tür içindeki kaliteli oyunları görmek için kutulara yakından bakın."
             )
         mesaj = f"{bulgu} <b>Yani:</b> {yani}"

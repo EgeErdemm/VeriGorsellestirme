@@ -210,7 +210,7 @@ def harita_text(r):
         )
         dil_anlami = (
             "Steam oyunlarının çoğu dünyaya İngilizce konuşuyor; Türkçe gibi daha az çevrilen "
-            "bir dile çeviri yapan oyun, genel PC pazarında o dilde daha az rakiple karşılaşır."
+            "bir dile çeviri yapan oyun, Steam örnekleminde o dilde daha az rakiple karşılaşır."
         )
     else:
         dil_bulgusu = "Steam’de tam bir yıla ait çıkış verisi bulunamadı."

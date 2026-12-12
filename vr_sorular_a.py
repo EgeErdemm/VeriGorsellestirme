@@ -741,6 +741,7 @@ def q3_text(r):
         "Nokta gruptaki tipik oyunu, yatay çizgi bu değerin olası aralığını gösterir. "
         "Oynat düğmesi ve yıl kaydırıcısıyla o yıla kadar çıkan oyunlarda grupların nasıl değiştiğini izleyebilirsiniz; son yıl tüm veridir. "
         "İlk %10, kendi fiyat grubunda aylık ilgisi en yüksek %10’luk dilimdeki oyunlardır.",
+        "Geçmiş yıllar da oyunların 2026’daki puan ve yorum sayılarıyla hesaplanır; o yılki ilgi ölçülmemiştir. Erken yıllarda çok geniş aralıklar grafiğin dışına taşabilir. "
         f"Steam sonuçları örneklemden gelir ve ilk %10’daki ücretsiz grupta {sv_u10_n} oyun bulunduğu için belirsizlik aralığı daha geniştir.",
     )
 
@@ -941,6 +942,17 @@ def q4_compute(mq, sv):
                 animasyon_yillari=animasyon_yillari, kismi_yil=kismi_yil)
 
 
+def _q4_baslik(r):
+    """Grafiğe sığan kısa başlık; ayrıntı ana mesaj kutusunda."""
+    parcalar = []
+    for platform, fark in r["degisimler"].items():
+        if r["p_degerleri"][platform] < 0.05:
+            parcalar.append(f"{_yer(platform)} {_sayi(abs(fark), 1)} puan {'arttı' if fark > 0 else 'azaldı'}")
+        else:
+            parcalar.append(f"{_yer(platform)} belirgin bir eğilim yok")
+    return "Ücretsiz oyun payı: " + (", ".join(parcalar) or "karşılaştırma için yeterli yıl yok")
+
+
 def q4_text(r):
     bulgular = []
     for platform, fark in r["degisimler"].items():
@@ -965,7 +977,9 @@ def q4_text(r):
         mesaj + " <b>Yani:</b> " + yani,
         "Kaydırıcı seçili çıkış yılının fiyat dağılımını, çizgiler yıllara göre ücretsiz oyun payını gösterir."
         + (" Gölgeli alan yıl tamamlanmadan toplanan veriyi gösterir." if r["kismi_yil"] in r["yillar"] else ""),
-        "Oranlar, Meta Quest kataloğunda ve Steam örnekleminde her yıl çıkan oyunların bilinen liste fiyatlarına dayanır.",
+        "Oranlar, her yıl çıkan oyunların 2026’daki liste fiyatlarına dayanır; çıktığında ücretli olan bir oyun sonradan ücretsiz olmuş olabilir. "
+        f"Eğilim, {r['ortak'][0]} ile {r['ortak'][-1]} paylarının karşılaştırılmasıyla sınandı." if r["ortak"] else
+        "Oranlar, her yıl çıkan oyunların 2026’daki liste fiyatlarına dayanır.",
     )
 
 
@@ -1008,7 +1022,7 @@ def _q4_animasyon(r):
     fig.update_xaxes(type="category", categoryorder="array", categoryarray=list(PLATFORMLAR), range=[-0.5, 1.5])
     fig.update_yaxes(title_text="Oyunların payı (%)", range=[0, 101], ticksuffix="%")
     _animasyon(fig, frames)
-    return _fig_baslik(fig, q4_text(r)[0], "Çıkış yılına ve platforma göre oyunların fiyat katmanlarındaki payları")
+    return _fig_baslik(fig, _q4_baslik(r), "Çıkış yılına ve platforma göre oyunların fiyat katmanlarındaki payları")
 
 
 def q4_figures(mq, sv, r):
@@ -1032,11 +1046,11 @@ def q4_figures(mq, sv, r):
         q = r["paylar"][QUEST][yil]["yuzdeler"]["Ücretsiz"]
         s = r["paylar"][STEAM][yil]["yuzdeler"]["Ücretsiz"]
         _ok(statik, yil, q, f"{QUEST} · %{_sayi(q, 1)}", ax=-75, ay=-36)
-        _ok(statik, yil, s, f"{STEAM} · %{_sayi(s, 1)}", ax=-85, ay=30)
+        _ok(statik, yil, s, f"{STEAM} · %{_sayi(s, 1)}", ax=-85, ay=-36)
     statik.update_xaxes(title_text="Çıkış yılı", dtick=1, tickformat="d")
     statik.update_yaxes(title_text="Ücretsiz oyunların payı (%)", range=[0, 102], ticksuffix="%")
     statik.update_layout(legend=dict(orientation="h", y=1.02))
-    _fig_baslik(statik, q4_text(r)[0], "Her çıkış yılında ücretsiz olan oyunların iki mağazadaki payları")
+    _fig_baslik(statik, _q4_baslik(r), "Her çıkış yılında ücretsiz olan oyunların iki mağazadaki payları")
     return [_q4_animasyon(r), statik]
 
 
@@ -1087,9 +1101,8 @@ def _q5_sonuc(r, platform):
     tur, v = firsat
     diger_tur, diger = kalabalik
     return (
-        f"{yer} aynı yıl çıkan oyunlar arasında öne çıkanların payı {tr_tur(tur)} grubunda "
-        f"<b>%{_sayi(v['oran'], 1)}</b>, en çok oyun bulunan {tr_tur(diger_tur)} grubunda "
-        f"<b>%{_sayi(diger['oran'], 1)}</b>."
+        f"{yer} öne çıkma oranı: {tr_tur(tur)} <b>%{_sayi(v['oran'], 1)}</b>, "
+        f"en kalabalık tür {tr_tur(diger_tur)} <b>%{_sayi(diger['oran'], 1)}</b>"
     )
 
 
@@ -1109,7 +1122,8 @@ def q5_text(r):
     return (
         mesaj + " <b>Yani:</b> Yeni oyununuz için tür seçerken az oyunla yüksek ilgi gören türleri de inceleyin ve karar vermeden önce bu ilgiyi kaç oyunun topladığına bakın.",
         f"Sağda daha çok oyun, yukarıda aynı yıl çıkanlar arasında aylık ilgide ilk %{r['referans']}’e girenlerin daha yüksek payı var. "
-        "Balon büyüdükçe seçilen yıla kadarki toplam ilgi artar.",
+        "Balon büyüdükçe seçilen yıla kadar çıkan oyunların toplam ilgisi artar.",
+        "Geçmiş yıllar da oyunların 2026’daki puan ve yorum sayılarıyla hesaplanır; o yılki ilgi ölçülmemiştir. "
         "Steam sonuçları örneklemden gelir ve az oyunlu türlerde birkaç oyun oranı büyük ölçüde değiştirebilir.",
     )
 

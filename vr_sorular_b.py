@@ -475,12 +475,16 @@ def q6_compute(mq, sv):
     )
 
 
-def _q6_yuksek_sonuc(r, platform):
+def _q6_yuksek_sonuc(r, platform, kisa=False):
     gruplar = {s["grup"]: s for s in r["satirlar"][platform] if s["band"] == "Yüksek kalite"}
     tek, buyuk = gruplar["1"], gruplar[BUYUK]
     if buyuk["ci_alt"] > tek["ci_ust"]:
+        if kisa:
+            return f"büyük yayıncılar {fmt_sayi(r['oran_yuksek'][platform], 1)} kat önde"
         return f"büyük yayıncıların tipik oyunu <b>{fmt_sayi(r['oran_yuksek'][platform], 1)} kat</b> daha çok ilgi görüyor"
     if tek["ci_alt"] > buyuk["ci_ust"]:
+        if kisa:
+            return f"tek oyunlu yayıncılar {fmt_sayi(1 / r['oran_yuksek'][platform], 1)} kat önde"
         return f"tek oyunlu yayıncıların tipik oyunu <b>{fmt_sayi(1 / r['oran_yuksek'][platform], 1)} kat</b> daha çok ilgi görüyor"
     return "fark belirsiz"
 
@@ -498,6 +502,7 @@ def q6_text(r):
         "İkinci grafikte noktalar tipik oyunun aylık ilgisini, çizgiler %95 güven aralığını gösterir."
     )
     dikkat = (
+        "Geçmiş yıllar da oyunların 2026’daki puan ve yorum sayılarıyla hesaplanır; o yılki ilgi ölçülmemiştir. "
         f"Steam’de yayıncı büyüklüğü, yayıncının {fmt_sayi(r['steam_orneklem_adedi'], 0)} oyunluk örneklemdeki oyun sayısıdır."
     )
     return mesaj, okuma, dikkat
@@ -879,7 +884,7 @@ def _q6_statik_ozet(r, kisa_baslik):
 def q6_figures(mq, sv, r):
     """Soru 6 için yıl yıl animasyonlu yayıncı haritası ve %95 güven aralıklı özet grafik."""
     kisa_baslik = "Yüksek puanlı oyunlarda " + ", ".join(
-        f"{_yer(p)} {_q6_yuksek_sonuc(r, p)}" for p in PLATFORMLAR
+        f"{_yer(p)} {_q6_yuksek_sonuc(r, p, kisa=True)}" for p in PLATFORMLAR
     )
     return [_q6_animasyon(r, kisa_baslik), _q6_statik_ozet(r, kisa_baslik)]
 

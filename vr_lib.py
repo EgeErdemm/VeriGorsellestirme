@@ -172,7 +172,7 @@ def load_data(steam="genel"):
 
 
 def clean_report(mq, sv):
-    """Altı temizleme maddesini ve analiz sütunlarının doluluk yüzdelerini ver."""
+    """Temizleme maddelerini ve analiz sütunlarının doluluk yüzdelerini ver."""
     from vr_style import ETIKET
 
     steam = sv["platform"].iloc[0] if len(sv) else "Steam"
@@ -198,6 +198,13 @@ def clean_report(mq, sv):
         f"{steam}{ek} ilk yayıncı kullanıldı. Yayıncı portföyleri her platformun kendi verisinde ayrı "
         "sayıldı ve 1, 2–3, 4–9 veya 10 ve üzeri oyun olarak gruplandı. "
         f"{steam}’de bu sayı 2.000 oyunluk örneklemdeki oyun sayısıdır, yayıncının tüm kataloğu değildir.",
+        f"Eksik değerler: fiyatı bilinmeyen oyunlar (Meta Quest’te {mq['fiyat'].isna().sum()}, {steam}{ek} "
+        f"{sv['fiyat'].isna().sum()}) tahmin edilmedi, fiyat kullanan grafiklere ve ML-2’ye alınmadı. ML-1’de eksik sayılar "
+        "ortanca ile dolduruldu, eksik kategoriler “Bilinmiyor” sayıldı.",
+        "Aykırı değerler: çok popüler oyunlar gerçek olduğu için silinmedi. Etkileri ortanca, log(1 + değer) dönüşümü "
+        "ve log eksenle azaltıldı; ML-1’de sayısal özellikler %1–%99 aralığına kırpıldı.",
+        "Kodlama ve ölçekleme: ML-1’de türler TF-IDF, kategoriler tek-sıcak (one-hot) kodlandı, sayılar standartlaştırıldı. "
+        "ML-2’de türler 0/1 sütunlarına çevrildi; doğrusal modelde bütün sütunlar standartlaştırıldı.",
     ]
     sutunlar = (*COMMON_COLUMNS, "vr_tipi", "mr", "horizon_plus")
     doluluk = {}
