@@ -1,0 +1,1123 @@
+"""ML-1: "You liked this game, what next?" Content-based recommender.
+
+Functions:
+- oneri_compute(mq, sv) -> recommendations, evaluation figures and network data
+- oneri_figures(mq, sv, r) -> [ag_fig]
+- oneri_basari(r) -> success chart and text for the models section
+- oneri_ozet(r) -> (finding, how to read, caveat) for the search box
+- oneri_text(r) -> [(finding, how to read, caveat)] for the network chart
+- oneri_arama_html(r) -> HTML search box: type a game, see its closest matches in either store
+
+Meta Quest and Steam are modelled separately and never merged row by row.
+Similarity uses Steam player tags, genre, title words, price tier and business model.
+Quest games borrow the tags of their Steam version; games without one rely on genre.
+Quality, popularity and publisher are kept out of the similarity.
+"""
+
+from collections import Counter
+from html import escape
+import json
+import re
+import time
+import unicodedata
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+
+from vr_lib import FIYAT_KATMANLARI, IS_MODELLERI, load_etiketler
+from vr_style import NOTR, PLATFORM_RENK, basari_grafigi, baslik, fmt_sayi, model_etiketi, tr_tur
+
+QUEST, STEAM = "Meta Quest", "Steam"
+PLATFORMLAR = (QUEST, STEAM)
+STEAM_NOTU = "the Steam data is not the whole store but 2,000 non-VR games drawn at random from its most visible part."
+
+ONERI_MIN_POP = 30
+ONERI_K = 5
+SECMELI_N = 10
+AG_N = 20
+AG_KOMSU_K = 2
+AG_ESIK = 0.35  # lowest similarity that draws a line in the network
+RASTGELE_TEKRAR = 5
+RANDOM_STATE = 42
+
+# Fixed block weights (sum = 1.0). Each block's cosine similarity is added with this share.
+_BLOK_AGIRLIKLARI = {
+    "etiket": 0.65,     # Steam player tags (magic, golf, rhythm...), TF-IDF weighted
+    "tur": 0.20,        # store genre list, TF-IDF weighted
+    "kategorik": 0.10,  # one-hot price tier and business model
+    "ad": 0.05,         # words shared by the titles
+}
+# If either game has no tags, this share of genre similarity stands in for tag similarity,
+# so games we know more about rank ahead of games that only match on genre.
+_ETIKETSIZ_PAY = 0.25
+_AD_DISI = frozenset("the of and vr a in to for demo free 2 3 ii".split())
+
+_IS_MODELI_TR = {
+    "Free": "Free",
+    "Free+IAP": "Free + in-app purchases",
+    "Paid": "Paid",
+    "Paid+IAP-DLC": "Paid + extra content",
+    "Unknown": "Unknown",
+}
+
+# Strips only edition or trial suffixes at the end of a title (Demo, Remastered, VR Edition, Deluxe,
+# GOTY...); words such as 'vr', 'gold', 'free' or 'classic' inside a title are left alone.
+_SURUM_EK_RE = re.compile(
+    r"(?:[\s:\-–—|/,]+|\s*\(\s*|\s*\[\s*)"
+    r"(?:"
+    r"(?:free|open|closed|public|early)?\s*(?:demo|trial|beta|alpha|prologue|lite)|"
+    r"(?:deluxe\s+)?remaster(?:ed)?|remake|"
+    r"(?:vr|deluxe|ultimate|complete|definitive|goty|game\s+of\s+the\s+year|"
+    r"gold|platinum|standard|special|expanded|enhanced|anniversary|"
+    r"collector'?s?|director'?s?|free|apprentice|farewell|classic|legacy|"
+    r"championship|steam|quest)\s+edition|"
+    r"director'?s?\s+cut|"
+    r"game\s+of\s+the\s+year|goty|deluxe|definitive|enhanced|legacy"
+    r")"
+    r"(?:\s*\)|\s*\])?\s*$",
+    re.IGNORECASE,
+)
+
+def _veriler(mq, sv):
+    return ((QUEST, mq), (STEAM, sv))
+
+
+def _yer(platform):
+    return "on Meta Quest" if platform == QUEST else "on Steam"
+
+
+def _temiz_ad(ad):
+    metin = unicodedata.normalize("NFKC", re.sub("[™®©]", "", str(ad)))  # NFKC would turn ™ into "TM"
+    metin = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", metin)
+    return " ".join(metin.split())
+
+
+def _kisa_ad(ad, sinir=26):
+    metin = _temiz_ad(ad)
+    return metin if len(metin) <= sinir else metin[: sinir - 1].rstrip() + "…"
+
+
+def _sayi(deger, basamak=1):
+    if deger is None or not np.isfinite(float(deger)):
+        return "—"
+    metin = f"{float(deger):,.{basamak}f}"
+    if basamak > 0:
+        metin = metin.rstrip("0").rstrip(".")
+    return metin
+
+
+def _fiyat_metni(deger):
+    if deger is None or pd.isna(deger) or not np.isfinite(float(deger)):
+        return "Unknown"
+    v = float(deger)
+    if v == 0.0:
+        return "Free"
+    return "$" + f"{v:,.2f}"
+
+
+def _tur_tr(deger):
+    if pd.isna(deger) or not str(deger).strip():
+        return "Unknown"
+    return tr_tur(str(deger).strip())
+
+
+def _turler_tr_listesi(turler):
+    if not isinstance(turler, (list, tuple)):
+        return []
+    gorulen = []
+    for t in turler:
+        tr_ad = _tur_tr(t)
+        if tr_ad and tr_ad not in gorulen:
+            gorulen.append(tr_ad)
+    return gorulen
+
+
+def _baslik_kok(ad):
+    """Drops edition suffixes (Demo, Remastered, VR Edition, Deluxe, GOTY...) of the same game."""
+    ham = unicodedata.normalize("NFKC", str(ad))
+    s = re.sub(r"[\u200b-\u200f\u2060\ufeff®™©]", "", ham).casefold().strip()
+    onceki = None
+    while onceki != s:
+        onceki = s
+        s = _SURUM_EK_RE.sub("", s).strip()
+    s_temiz = re.sub(r"[^\w]+", " ", s.replace("_", " ")).strip()
+    if s_temiz:
+        return s_temiz
+    return re.sub(r"[^\w]+", " ", ham.casefold().replace("_", " ")).strip()
+
+
+def _baslik_metni(mesaj, alt):
+    temiz = mesaj.replace("<b>", "").replace("</b>", "")
+    return (
+        f"<b>{escape(temiz)}</b><br>"
+        f"<span style='font-size:13px;color:#475569'>{escape(alt)}</span>"
+    )
+
+
+def _birim(M):
+    """L2-normalises rows; an empty row stays zero."""
+    n = np.linalg.norm(M, axis=1, keepdims=True)
+    return np.divide(M, n, out=np.zeros_like(M), where=n > 0)
+
+
+def _tfidf(satirlar):
+    """Builds a TF-IDF weighted, L2-normalised matrix from {term: weight} dictionaries."""
+    sozluk = {t: i for i, t in enumerate(sorted({t for s in satirlar for t in s}))}
+    M = np.zeros((len(satirlar), max(len(sozluk), 1)), dtype=float)
+    for i, satir in enumerate(satirlar):
+        for t, w in satir.items():
+            M[i, sozluk[t]] = w
+    idf = np.log((1.0 + len(satirlar)) / (1.0 + (M > 0).sum(axis=0))) + 1.0
+    return _birim(M * idf)
+
+
+def _tek_sicak(seri, kategoriler):
+    degerler = seri.astype("object").fillna("Unknown").astype(str)
+    return np.column_stack([(degerler == k).to_numpy(dtype=float) for k in (*kategoriler, "Unknown")])
+
+
+def _benzerlik_matrisi(df, etiketler, kokler, S_tur):
+    """Adds up the blocks' cosine similarities using their weights."""
+    E = _tfidf(etiketler)
+    A = _tfidf([{w: 1.0 for w in k.split() if w not in _AD_DISI} for k in kokler])
+    K = _birim(np.hstack([
+        _tek_sicak(df["fiyat_katmani"], FIYAT_KATMANLARI), _tek_sicak(df["is_modeli"], IS_MODELLERI),
+    ]))
+    var = np.array([bool(e) for e in etiketler])
+    S_etiket = np.where(np.outer(var, var), E @ E.T, _ETIKETSIZ_PAY * S_tur)
+    w = _BLOK_AGIRLIKLARI
+    return w["etiket"] * S_etiket + w["tur"] * S_tur + w["kategorik"] * (K @ K.T) + w["ad"] * (A @ A.T)
+
+
+def _ortak_etiketler(a, b, adet=4):
+    """Steam tags that are strong in both games."""
+    return sorted(a.keys() & b.keys(), key=lambda t: -a[t] * b[t])[:adet]
+
+
+def _en_yakin_oneriler(S, kokler, k=ONERI_K, seed=RANDOM_STATE):
+    """Finds the k nearest neighbours of every game, skipping itself and other editions of it."""
+    n = S.shape[0]
+    rng = np.random.default_rng(seed)
+    # Tiny seeded tie-breaker, so equal scores do not fall back to CSV order (popularity)
+    kirici = rng.uniform(0.0, 1e-12, size=n)
+    aday_pencere = min(max(k * 8, 40), n)
+
+    recs = np.empty((n, k), dtype=int)
+    sims = np.empty((n, k), dtype=float)
+
+    for i in range(n):
+        skor = S[i] + kirici
+        if aday_pencere < n:
+            kismi = np.argpartition(-skor, aday_pencere - 1)[:aday_pencere]
+            sira = kismi[np.argsort(-skor[kismi])]
+        else:
+            sira = np.argsort(-skor)
+
+        gorulen = {kokler[i]}
+        secilen = []
+        for j in sira:
+            j_int = int(j)
+            if j_int == i:
+                continue
+            kj = kokler[j_int]
+            if kj in gorulen:
+                continue
+            gorulen.add(kj)
+            secilen.append(j_int)
+            if len(secilen) == k:
+                break
+
+        if len(secilen) < k:
+            for j in np.argsort(-skor):
+                j_int = int(j)
+                if j_int == i:
+                    continue
+                kj = kokler[j_int]
+                if kj in gorulen:
+                    continue
+                gorulen.add(kj)
+                secilen.append(j_int)
+                if len(secilen) == k:
+                    break
+
+        recs[i] = secilen
+        sims[i] = np.clip(S[i, secilen], 0.0, 1.0)
+    return recs, sims
+
+
+def _ortak_tur_payi(recs, tur_kumeleri):
+    n, _ = recs.shape
+    eslesen = 0
+    toplam = 0
+    for i in range(n):
+        ti = tur_kumeleri[i]
+        if not ti:
+            continue
+        for j in recs[i]:
+            tj = tur_kumeleri[j]
+            if not tj:
+                continue
+            toplam += 1
+            if ti & tj:
+                eslesen += 1
+    return float(eslesen / toplam) if toplam else 0.0
+
+
+def _ayni_ana_tur_payi(recs, ana_arr, ana_ok):
+    k = recs.shape[1]
+    src_ana = np.repeat(ana_arr, k)
+    src_ok = np.repeat(ana_ok, k)
+    dst = recs.ravel()
+    iki_dolu = src_ok & ana_ok[dst]
+    return float((src_ana[iki_dolu] == ana_arr[dst][iki_dolu]).mean()) if iki_dolu.any() else 0.0
+
+
+def _ayni_yayinci_payi(recs, pub, pub_ok):
+    k = recs.shape[1]
+    src_pub = np.repeat(pub, k)
+    src_ok = np.repeat(pub_ok, k)
+    dst = recs.ravel()
+    iki_dolu = src_ok & pub_ok[dst]
+    return float((src_pub[iki_dolu] == pub[dst][iki_dolu]).mean()) if iki_dolu.any() else 0.0
+
+
+def _tam_esitlik_orani(sims, atol=1e-12):
+    """Share of candidates with at least one exact tie among their unrounded top-K similarities."""
+    if sims.shape[1] < 2:
+        return 0.0
+    esit_satir = np.any(np.isclose(np.diff(sims, axis=1), 0.0, atol=atol), axis=1)
+    return float(esit_satir.mean())
+
+
+def _olculeri_hesapla(recs, sims, n, is_top10, pub, pub_ok, ana_arr, ana_ok, tur_kumeleri):
+    return dict(
+        katalog_kapsami=float(len(np.unique(recs)) / n),
+        kesif_payi=float((~is_top10[recs]).mean()),
+        ayni_yayinci_payi=_ayni_yayinci_payi(recs, pub, pub_ok),
+        ayni_ana_tur_payi=_ayni_ana_tur_payi(recs, ana_arr, ana_ok),
+        ortak_tur_payi=_ortak_tur_payi(recs, tur_kumeleri),
+        tam_esitlik_orani=_tam_esitlik_orani(sims),
+        ort_benzerlik=float(sims.mean()),
+    )
+
+
+def _rastgele_kiyas(
+    n, kokler, is_top10, pub, pub_ok, ana_arr, ana_ok, tur_kumeleri,
+    k=ONERI_K, tekrar=RASTGELE_TEKRAR,
+):
+    """Seeded random recommendations under the same rules, used as a baseline."""
+    rng = np.random.default_rng(RANDOM_STATE + 101)
+    kapsamlar, kesifler, yayincilar, ana_turler, ortak_turler = [], [], [], [], []
+
+    for _ in range(tekrar):
+        r_recs = np.empty((n, k), dtype=int)
+        for i in range(n):
+            gorulen = {kokler[i]}
+            secilen = []
+            while len(secilen) < k:
+                j = int(rng.integers(0, n))
+                if j == i or kokler[j] in gorulen:
+                    continue
+                gorulen.add(kokler[j])
+                secilen.append(j)
+            r_recs[i] = secilen
+
+        kapsamlar.append(len(np.unique(r_recs)) / n)
+        kesifler.append(float((~is_top10[r_recs]).mean()))
+        yayincilar.append(_ayni_yayinci_payi(r_recs, pub, pub_ok))
+        ana_turler.append(_ayni_ana_tur_payi(r_recs, ana_arr, ana_ok))
+        ortak_turler.append(_ortak_tur_payi(r_recs, tur_kumeleri))
+
+    return dict(
+        rastgele_kapsam=float(np.mean(kapsamlar)),
+        rastgele_kesif_payi=float(np.mean(kesifler)),
+        rastgele_ayni_yayinci_payi=float(np.mean(yayincilar)),
+        rastgele_ayni_ana_tur_payi=float(np.mean(ana_turler)),
+        rastgele_ortak_tur_payi=float(np.mean(ortak_turler)),
+    )
+
+
+def _klasik_mds_2b(S_sub):
+    """Deterministic 2D classical MDS positions from the similarity matrix, with light de-overlapping."""
+    n = S_sub.shape[0]
+    D2 = np.clip(2.0 * (1.0 - S_sub), 0.0, None)
+    H = np.eye(n) - np.ones((n, n)) / n
+    B = -0.5 * (H @ D2 @ H)
+    ozdeger, ozvektor = np.linalg.eigh(B)
+    sira = np.argsort(ozdeger)[::-1][:2]
+    degerler = np.maximum(ozdeger[sira], 0.0)
+    konum = ozvektor[:, sira] * np.sqrt(degerler)
+
+    # Deterministic orientation
+    for eksen in range(2):
+        en_buyuk = int(np.argmax(np.abs(konum[:, eksen])))
+        if konum[en_buyuk, eksen] < 0:
+            konum[:, eksen] *= -1.0
+
+    # Scale to [-1, 1]
+    for eksen in range(2):
+        span = float(np.max(np.abs(konum[:, eksen])))
+        if span > 1e-9:
+            konum[:, eksen] /= span
+
+    # Push very close nodes slightly apart (deterministic)
+    min_mesafe = 0.20
+    for _ in range(30):
+        hareket = False
+        for i in range(n):
+            for j in range(i + 1, n):
+                fark = konum[i] - konum[j]
+                mesafe = float(np.hypot(fark[0], fark[1]))
+                if mesafe < min_mesafe:
+                    if mesafe < 1e-6:
+                        aci = 2.0 * np.pi * ((i * 7 + j * 13) % 360) / 360.0
+                        yon = np.array([np.cos(aci), np.sin(aci)])
+                    else:
+                        yon = fark / mesafe
+                    itme = 0.5 * (min_mesafe - mesafe) * 0.55 * yon
+                    konum[i] += itme
+                    konum[j] -= itme
+                    hareket = True
+        if not hareket:
+            break
+
+    # Fit back into [-1, 1]
+    for eksen in range(2):
+        span = float(np.max(np.abs(konum[:, eksen])))
+        if span > 1e-9:
+            konum[:, eksen] /= span
+    return konum
+
+
+def _benzersiz_populer_indeksler(df, kokler, adet):
+    """Picks the N most popular games without repeating editions of the same title."""
+    sirali = df["populerlik"].astype(float).sort_values(ascending=False).index.tolist()
+    gorulen = set()
+    secilen = []
+    for idx in sirali:
+        k = kokler[idx]
+        if k in gorulen:
+            continue
+        gorulen.add(k)
+        secilen.append(int(idx))
+        if len(secilen) == adet:
+            break
+    return secilen
+
+
+def _platform_hesapla(platform, veri):
+    df = veri.loc[
+        veri["populerlik"].notna()
+        & veri["populerlik"].ge(ONERI_MIN_POP)
+        & veri["baslik"].notna()
+    ].copy().reset_index(drop=True)
+
+    n = len(df)
+    if n <= ONERI_K:
+        raise ValueError(f"{platform}: not enough candidate games to recommend from ({n}).")
+
+    adlar = [_temiz_ad(v) for v in df["baslik"]]
+    kokler = [_baslik_kok(v) for v in adlar]
+    turler_tr = [_turler_tr_listesi(lst) for lst in df["turler"]]
+    tur_kumeleri = [set(lst) for lst in turler_tr]
+    ana_turler_tr = [_tur_tr(v) for v in df["ana_tur"]]
+    ana_arr = df["ana_tur"].astype("object").to_numpy()
+    ana_ok = pd.notna(ana_arr) & (pd.Series(ana_arr).astype(str).str.strip() != "").to_numpy()
+
+    G = _tfidf([dict.fromkeys(lst, 1.0) for lst in df["turler"]])
+    S_tur = np.clip(G @ G.T, 0.0, 1.0)
+    tum_etiketler = load_etiketler(platform)
+    kimlik = df["Meta_App_ID" if platform == QUEST else "appid"]
+    etiketler = [tum_etiketler.get(int(k), {}) for k in kimlik]
+    S_ham = _benzerlik_matrisi(df, etiketler, kokler, S_tur)
+    S = np.clip(S_ham, 0.0, 1.0)
+    recs, sims = _en_yakin_oneriler(S, kokler, k=ONERI_K, seed=RANDOM_STATE)
+
+    # Simple baseline: genre similarity only (TF-IDF cosine)
+    recs_tur, sims_tur = _en_yakin_oneriler(S_tur, kokler, k=ONERI_K, seed=RANDOM_STATE)
+
+    # Evaluation measures (no real player behaviour available, so these are proxies)
+    q90 = float(veri["populerlik"].dropna().quantile(0.90))
+    pop_dizi = df["populerlik"].to_numpy(dtype=float)
+    is_top10 = pop_dizi > q90
+
+    pub = df["yayinci"].astype("object").to_numpy()
+    pub_ok = pd.notna(pub) & (pd.Series(pub).astype(str).str.strip() != "").to_numpy()
+
+    model_olcu = _olculeri_hesapla(recs, sims, n, is_top10, pub, pub_ok, ana_arr, ana_ok, tur_kumeleri)
+    temel_olcu = _olculeri_hesapla(recs_tur, sims_tur, n, is_top10, pub, pub_ok, ana_arr, ana_ok, tur_kumeleri)
+    rastgele = _rastgele_kiyas(n, kokler, is_top10, pub, pub_ok, ana_arr, ana_ok, tur_kumeleri, k=ONERI_K)
+
+    r_yay = rastgele["rastgele_ayni_yayinci_payi"]
+    t_yay = temel_olcu["ayni_yayinci_payi"]
+    ayni_yayinci_kat = float(model_olcu["ayni_yayinci_payi"] / r_yay) if r_yay > 0 else 0.0
+    ayni_yayinci_temel_kat = float(model_olcu["ayni_yayinci_payi"] / t_yay) if t_yay > 0 else 0.0
+
+    # The SECMELI_N most popular games with 5 recommendations each
+    secmeli_indeksler = _benzersiz_populer_indeksler(df, kokler, SECMELI_N)
+    secmeli = []
+    secmeli_esitliksiz = 0
+    for i in secmeli_indeksler:
+        fiyat_i = float(df.loc[i, "fiyat"]) if pd.notna(df.loc[i, "fiyat"]) else None
+        im_ham = str(df.loc[i, "is_modeli"]) if pd.notna(df.loc[i, "is_modeli"]) else "Unknown"
+        fk_ham = str(df.loc[i, "fiyat_katmani"]) if pd.notna(df.loc[i, "fiyat_katmani"]) else "Unknown"
+        oneri_listesi = []
+        for j, sim_val in zip(recs[i], sims[i]):
+            j_int = int(j)
+            fiyat_j = float(df.loc[j_int, "fiyat"]) if pd.notna(df.loc[j_int, "fiyat"]) else None
+            ortak = [t for t in turler_tr[i] if t in tur_kumeleri[j_int]]
+            ayni_y = bool(pub_ok[i] and pub_ok[j_int] and pub[i] == pub[j_int])
+            oneri_listesi.append(dict(
+                indeks=j_int,
+                baslik=adlar[j_int],
+                kok=kokler[j_int],
+                benzerlik=float(sim_val),
+                populerlik=int(df.loc[j_int, "populerlik"]),
+                fiyat=fiyat_j,
+                fiyat_metin=_fiyat_metni(fiyat_j),
+                fiyat_katmani=(
+                    str(df.loc[j_int, "fiyat_katmani"])
+                    if pd.notna(df.loc[j_int, "fiyat_katmani"]) else "Unknown"
+                ),
+                ana_tur_tr=ana_turler_tr[j_int],
+                turler_tr=turler_tr[j_int],
+                ortak_turler_tr=ortak,
+                ayni_yayinci=ayni_y,
+                ilk10_disi=bool(not is_top10[j_int]),
+            ))
+        sim_dizi = np.array([o["benzerlik"] for o in oneri_listesi], dtype=float)
+        if not np.any(np.isclose(np.diff(sim_dizi), 0.0, atol=1e-12)):
+            secmeli_esitliksiz += 1
+        secmeli.append(dict(
+            indeks=i,
+            baslik=adlar[i],
+            kok=kokler[i],
+            populerlik=int(df.loc[i, "populerlik"]),
+            aylik_populerlik=float(df.loc[i, "aylik_populerlik"]),
+            fiyat=fiyat_i,
+            fiyat_metin=_fiyat_metni(fiyat_i),
+            fiyat_katmani=fk_ham,
+            is_modeli_tr=_IS_MODELI_TR.get(im_ham, im_ham),
+            ana_tur_tr=ana_turler_tr[i],
+            turler_tr=turler_tr[i],
+            yayinci=str(pub[i]) if pub_ok[i] else "Unknown",
+            oneriler=oneri_listesi,
+        ))
+
+    olculer = dict(
+        katalog_kapsami=model_olcu["katalog_kapsami"],
+        rastgele_kapsam=rastgele["rastgele_kapsam"],
+        temel_kapsam=temel_olcu["katalog_kapsami"],
+        kesif_payi=model_olcu["kesif_payi"],
+        rastgele_kesif_payi=rastgele["rastgele_kesif_payi"],
+        temel_kesif_payi=temel_olcu["kesif_payi"],
+        ayni_yayinci_payi=model_olcu["ayni_yayinci_payi"],
+        rastgele_ayni_yayinci_payi=r_yay,
+        temel_ayni_yayinci_payi=t_yay,
+        ayni_yayinci_kat=ayni_yayinci_kat,
+        ayni_yayinci_temel_kat=ayni_yayinci_temel_kat,
+        ayni_ana_tur_payi=model_olcu["ayni_ana_tur_payi"],
+        temel_ayni_ana_tur_payi=temel_olcu["ayni_ana_tur_payi"],
+        rastgele_ayni_ana_tur_payi=rastgele["rastgele_ayni_ana_tur_payi"],
+        ortak_tur_payi=model_olcu["ortak_tur_payi"],
+        temel_ortak_tur_payi=temel_olcu["ortak_tur_payi"],
+        rastgele_ortak_tur_payi=rastgele["rastgele_ortak_tur_payi"],
+        tam_esitlik_orani=model_olcu["tam_esitlik_orani"],
+        temel_tam_esitlik_orani=temel_olcu["tam_esitlik_orani"],
+        secmeli_farkli_sayi=int(secmeli_esitliksiz),
+        secmeli_toplam=len(secmeli),
+        ort_benzerlik=model_olcu["ort_benzerlik"],
+    )
+
+    yontem_kiyas = dict(
+        bu_model=dict(
+            ayni_yayinci_payi=model_olcu["ayni_yayinci_payi"],
+            ayni_ana_tur_payi=model_olcu["ayni_ana_tur_payi"],
+            kesif_payi=model_olcu["kesif_payi"],
+            katalog_kapsami=model_olcu["katalog_kapsami"],
+            tam_esitlik_orani=model_olcu["tam_esitlik_orani"],
+        ),
+        yalniz_tur=dict(
+            ayni_yayinci_payi=temel_olcu["ayni_yayinci_payi"],
+            ayni_ana_tur_payi=temel_olcu["ayni_ana_tur_payi"],
+            kesif_payi=temel_olcu["kesif_payi"],
+            katalog_kapsami=temel_olcu["katalog_kapsami"],
+            tam_esitlik_orani=temel_olcu["tam_esitlik_orani"],
+        ),
+        rastgele=dict(
+            ayni_yayinci_payi=r_yay,
+            ayni_ana_tur_payi=rastgele["rastgele_ayni_ana_tur_payi"],
+            kesif_payi=rastgele["rastgele_kesif_payi"],
+            katalog_kapsami=rastgele["rastgele_kapsam"],
+        ),
+    )
+
+    # Network: the AG_N most popular games and their AG_KOMSU_K nearest neighbours in that group
+    ag_indeksler = _benzersiz_populer_indeksler(df, kokler, AG_N)
+    S_ag_ham = S_ham[np.ix_(ag_indeksler, ag_indeksler)]
+    S_ag = np.clip(S_ag_ham, 0.0, 1.0)
+    konumlar = _klasik_mds_2b(S_ag_ham)
+
+    kenar_set = set()
+    kenarlar = []
+    node_komsular = [[] for _ in range(len(ag_indeksler))]
+
+    for u_pos, u_idx in enumerate(ag_indeksler):
+        satir = S_ag[u_pos].copy()
+        satir[u_pos] = -1.0
+        komsu_poslar = np.argsort(-satir)[:AG_KOMSU_K]
+        for v_pos in komsu_poslar:
+            v_pos = int(v_pos)
+            v_idx = ag_indeksler[v_pos]
+            sim_uv = float(np.clip(S_ag[u_pos, v_pos], 0.0, 1.0))
+            node_komsular[u_pos].append((adlar[v_idx], sim_uv))
+            anahtar = (min(u_pos, v_pos), max(u_pos, v_pos))
+            if anahtar not in kenar_set:
+                kenar_set.add(anahtar)
+                ortak = [t for t in turler_tr[u_idx] if t in tur_kumeleri[v_idx]]
+                kenarlar.append(dict(
+                    kaynak=anahtar[0],
+                    hedef=anahtar[1],
+                    benzerlik=sim_uv,
+                    kaynak_ad=adlar[ag_indeksler[anahtar[0]]],
+                    hedef_ad=adlar[ag_indeksler[anahtar[1]]],
+                    ortak_turler_tr=ortak,
+                    ayni_ana_tur=(ana_turler_tr[ag_indeksler[anahtar[0]]] == ana_turler_tr[ag_indeksler[anahtar[1]]]),
+                ))
+
+    dugumler = []
+    for pos, idx in enumerate(ag_indeksler):
+        fiyat_i = float(df.loc[idx, "fiyat"]) if pd.notna(df.loc[idx, "fiyat"]) else None
+        ilk_rec_idx = int(recs[idx, 0])
+        ilk_rec_sim = float(sims[idx, 0])
+        dugumler.append(dict(
+            sira=pos + 1,
+            indeks=idx,
+            baslik=adlar[idx],
+            x=float(konumlar[pos, 0]),
+            y=float(konumlar[pos, 1]),
+            populerlik=int(df.loc[idx, "populerlik"]),
+            aylik_populerlik=float(df.loc[idx, "aylik_populerlik"]),
+            fiyat_metin=_fiyat_metni(fiyat_i),
+            ana_tur_tr=ana_turler_tr[idx],
+            turler_tr=turler_tr[idx],
+            komsular=node_komsular[pos],
+            ilk_oneri=(adlar[ilk_rec_idx], ilk_rec_sim),
+        ))
+
+    tur_sayim = Counter(d["ana_tur_tr"] for d in dugumler)
+    baskin_tur_tr, baskin_tur_sayi = tur_sayim.most_common(1)[0]
+    ayni_tur_kenar_payi = (
+        float(sum(1 for e in kenarlar if e["ayni_ana_tur"]) / len(kenarlar))
+        if kenarlar else 0.0
+    )
+    # Same-genre share expected from random pairs, given the genre mix: sum(p_t^2)
+    n_dugum = len(dugumler)
+    beklenen_ayni_tur_payi = float(sum((c / n_dugum) ** 2 for c in tur_sayim.values())) if n_dugum else 0.0
+
+    return dict(
+        n_toplam=int(len(veri)),
+        n_aday=int(n),
+        n_etiketli=sum(map(bool, etiketler)),
+        min_pop=ONERI_MIN_POP,
+        k=ONERI_K,
+        pop_ilk10_esik=q90,
+        olculer=olculer,
+        yontem_kiyas=yontem_kiyas,
+        secmeli=secmeli,
+        ag=dict(
+            dugumler=dugumler,
+            kenarlar=kenarlar,
+            baskin_tur_tr=baskin_tur_tr,
+            baskin_tur_sayi=int(baskin_tur_sayi),
+            ayni_tur_kenar_payi=ayni_tur_kenar_payi,
+            beklenen_ayni_tur_payi=beklenen_ayni_tur_payi,
+        ),
+        tum_oneriler=recs,
+        tum_benzerlik=sims,
+        aday_basliklar=adlar,
+        aday_kokler=kokler,
+        aday_etiketler=etiketler,
+        ornek=next((i for i in _benzersiz_populer_indeksler(df, kokler, n) if etiketler[i]), 0),
+        aday_turler_tr=turler_tr,
+        aday_ana_tur_tr=ana_turler_tr,
+        aday_fiyat_metin=[
+            _fiyat_metni(float(v) if pd.notna(v) else None) for v in df["fiyat"]
+        ],
+        aday_populerlik=[int(v) for v in df["populerlik"]],
+    )
+
+
+def oneri_compute(mq, sv):
+    """Computes the content-based recommender for each store separately."""
+    t0 = time.perf_counter()
+    platformlar = {
+        platform: _platform_hesapla(platform, veri)
+        for platform, veri in _veriler(mq, sv)
+    }
+    return dict(
+        platformlar=platformlar,
+        blok_agirliklari=dict(_BLOK_AGIRLIKLARI),
+        sure_sn=float(time.perf_counter() - t0),
+    )
+
+
+def _ag_yerlesimi(dugumler, kenarlar):
+    """Pulls linked games together, keeps labels apart and lines up unlinked games at the bottom."""
+    n = len(dugumler)
+    bagli = sorted({u for e in kenarlar for u in (e["kaynak"], e["hedef"])})
+    yalniz = [i for i in range(n) if i not in bagli]
+    konum = np.array([[d["x"], d["y"]] for d in dugumler], dtype=float)
+    if bagli:
+        yer = {u: i for i, u in enumerate(bagli)}
+        P = konum[bagli].copy()
+        ideal = 1.1 / np.sqrt(len(bagli))
+        for adim in range(400):  # spring model: links pull, every pair pushes
+            fark = P[:, None, :] - P[None, :, :]
+            uzak = np.maximum(np.linalg.norm(fark, axis=2), 0.02)
+            kuvvet = (fark / uzak[..., None] * (ideal ** 2 / uzak)[..., None]).sum(axis=1)
+            for e in kenarlar:
+                a, b = yer[e["kaynak"]], yer[e["hedef"]]
+                cekim = (P[a] - P[b]) * np.linalg.norm(P[a] - P[b]) / ideal
+                kuvvet[a] -= cekim
+                kuvvet[b] += cekim
+            kuvvet -= 0.6 * P
+            boy = np.maximum(np.linalg.norm(kuvvet, axis=1, keepdims=True), 1e-9)
+            P += kuvvet / boy * np.minimum(boy, 0.08 * (1 - adim / 400))
+
+        def sigdir(Q):
+            alt, ust = Q.min(axis=0), Q.max(axis=0)
+            return (Q - (alt + ust) / 2) / np.maximum((ust - alt) / 2, 1e-9)
+
+        P = sigdir(P)
+        for _ in range(300):  # keep the wide, low label boxes from overlapping
+            hareket = False
+            for i in range(len(P)):
+                for j in range(i + 1, len(P)):
+                    dx, dy = P[i] - P[j]
+                    if abs(dx) < 0.36 and abs(dy) < 0.19:
+                        it = 0.5 * (0.19 - abs(dy)) + 0.002
+                        yon = 1.0 if dy >= 0 else -1.0
+                        P[i, 1] += yon * it
+                        P[j, 1] -= yon * it
+                        hareket = True
+            if not hareket:
+                break
+        konum[bagli] = sigdir(P)
+    for sira, i in enumerate(yalniz):  # at most 5 games per row so names do not collide
+        satir, sutun = divmod(sira, 5)
+        konum[i] = [-0.88 + 0.44 * sutun, -1.55 - 0.25 * satir]
+    return konum, yalniz
+
+
+def _ag_figure(r):
+    """Links similar games among the AG_N most popular ones; buttons switch the store."""
+    fig = go.Figure()
+    alt_baslik = f"Line = two similar games (similarity of at least {_sayi(AG_ESIK, 2)})"
+    basliklar, notlar, iz_platform = [], [], []
+
+    for platform in PLATFORMLAR:
+        ag = r["platformlar"][platform]["ag"]
+        dugumler = ag["dugumler"]
+        kenarlar = [e for e in ag["kenarlar"] if e["benzerlik"] >= AG_ESIK]
+        konum, yalniz = _ag_yerlesimi(dugumler, kenarlar)
+        gorunur = platform == PLATFORMLAR[0]
+
+        ex, ey = [], []
+        for e in kenarlar:
+            ex.extend([konum[e["kaynak"], 0], konum[e["hedef"], 0], None])
+            ey.extend([konum[e["kaynak"], 1], konum[e["hedef"], 1], None])
+        fig.add_trace(go.Scatter(
+            x=ex, y=ey, mode="lines", line=dict(color="#94A3B8", width=2),
+            hoverinfo="skip", visible=gorunur, name=f"{platform} links",
+        ))
+        fig.add_trace(go.Scatter(
+            x=konum[:, 0], y=konum[:, 1], mode="markers", visible=gorunur, name=platform,
+            cliponaxis=False,
+            marker=dict(
+                size=18, line=dict(width=2, color="white"),
+                color=[NOTR if i in yalniz else PLATFORM_RENK[platform] for i in range(len(dugumler))],
+            ),
+            customdata=[[
+                escape(d["baslik"]),
+                escape(", ".join(d["turler_tr"]) or "Not listed"),
+                escape(d["fiyat_metin"]),
+                escape(f"{d['komsular'][0][0]} ({_sayi(d['komsular'][0][1], 2)})"),
+            ] for d in dugumler],
+            hovertemplate=(
+                "<b>%{customdata[0]}</b><br>Genres: %{customdata[1]}<br>Price: %{customdata[2]}<br>"
+                "Closest in this group: %{customdata[3]}<extra></extra>"
+            ),
+        ))
+        iz_platform.extend([platform, platform])
+        basliklar.append(
+            f"Which of the {len(dugumler)} most popular games "
+            f"{'on Meta Quest' if platform == QUEST else 'in the Steam sample'} are alike?"
+        )
+        # Names are notes with a light background, so lines passing underneath do not hurt legibility
+        adlar = [dict(
+            x=float(x), y=float(y), xref="x", yref="y", yshift=-20, showarrow=False,
+            text=escape(_kisa_ad(d["baslik"], 24)), font=dict(size=12, color="#0F172A"),
+            bgcolor="rgba(255,255,255,0.85)", borderpad=0,
+        ) for d, (x, y) in zip(dugumler, konum)]
+        notlar.append(adlar + ([dict(
+            x=-1.12, y=-1.40, xref="x", yref="y", xanchor="left", yanchor="bottom", showarrow=False,
+            text="<b>No close match within this group</b>", font=dict(size=12, color="#475569"),
+        )] if yalniz else []))
+
+    baslik(fig, basliklar[0], alt_baslik)
+    fig.update_xaxes(visible=False, range=[-1.18, 1.18])
+    fig.update_yaxes(visible=False, range=[-2.0, 1.1])
+    fig.update_layout(
+        height=740, showlegend=False, margin=dict(l=20, r=20, t=140, b=20),
+        annotations=notlar[0],
+        updatemenus=[dict(
+            type="buttons", direction="right", showactive=True,
+            x=0.0, xanchor="left", y=1.0, yanchor="bottom", pad=dict(t=0, b=0),
+            bgcolor="#F8FAFC", bordercolor="#CBD5E1", font=dict(size=13, color="#0F172A"),
+            buttons=[dict(
+                label=platform, method="update",
+                args=[
+                    {"visible": [p == platform for p in iz_platform]},
+                    {"title.text": _baslik_metni(basliklar[i], alt_baslik), "annotations": notlar[i]},
+                ],
+            ) for i, platform in enumerate(PLATFORMLAR)],
+        )],
+    )
+    return fig
+
+
+def oneri_figures(mq, sv, r):
+    """Returns [ag_fig]."""
+    return [
+        model_etiketi(_ag_figure(r), f"nearest neighbours (k-NN, k = {AG_KOMSU_K}) · cosine similarity"),
+    ]
+
+
+def oneri_basari(r):
+    """(figure, (finding, how to read, caveat)) of ML-1 for the models section."""
+    kiyas = {p: r["platformlar"][p]["yontem_kiyas"] for p in PLATFORMLAR}
+    pay = {p: [k[y]["ayni_ana_tur_payi"] for y in ("rastgele", "bu_model")] for p, k in kiyas.items()}
+    (q_rast, q), (s_rast, s) = pay.values()
+    fig = basari_grafigi(
+        pay, ("Random picks", "<b>k-NN<br>(our model)</b>"),
+        f"ML-1: {_sayi(100 * q, 0)} of 100 picks on Quest and {_sayi(100 * s, 0)} on Steam share the main genre",
+        f"Precision@{ONERI_K}: share of the first {ONERI_K} recommendations with the same main genre as the chosen game", vurgulu=1,
+    )
+    mesaj = (
+        f"When you choose a game, <b>{_sayi(100 * q, 0)}%</b> of the model's recommendations on Meta Quest and "
+        f"<b>{_sayi(100 * s, 0)}%</b> on Steam have the same main genre. Random picks would manage {_sayi(100 * q_rast, 0)}% and "
+        f"{_sayi(100 * s_rast, 0)}%. "
+        "<b>In practice:</b> The list you get stays close to the kind of game you picked."
+    )
+    okuma = "The taller the bar, the better the recommendations match the genre of the chosen game. The dark bars are the model we use."
+    q_tur, s_tur = (k["yalniz_tur"]["ayni_ana_tur_payi"] for k in kiyas.values())
+    dikkat = (
+        f"A method that looks at genre alone scores {_sayi(100 * q_tur, 0)}% and {_sayi(100 * s_tur, 0)}% here. We did not choose it because "
+        "it cannot tell apart very different games of one genre, whereas our model also reads play-style tags such as magic, golf or rhythm. "
+        "We did not measure whether players like the recommendations."
+    )
+    return model_etiketi(fig, "nearest neighbours (k-NN) · cosine similarity"), (mesaj, okuma, dikkat)
+
+
+def oneri_ozet(r):
+    """(finding, how to read, caveat) shown under the search box; the finding also feeds the summary card."""
+    mq_r, sv_r = (r["platformlar"][p] for p in PLATFORMLAR)
+    mq_o, sv_o = mq_r["olculer"], sv_r["olculer"]
+
+    def kac(olcu, anahtar):
+        return _sayi(olcu[anahtar] * ONERI_K, 1)
+
+    ornek = mq_r["aday_basliklar"][mq_r["ornek"]]
+    ornek_uc = ", ".join(mq_r["aday_basliklar"][j] for j in mq_r["tum_oneriler"][mq_r["ornek"]][:3])
+    mesaj = (
+        f"Type a game you enjoyed and the model lists the {ONERI_K} most similar ones. For “{ornek}” the first three are "
+        f"{ornek_uc}. Out of every {ONERI_K} recommendations, <b>{kac(mq_o, 'ayni_ana_tur_payi')}</b> on Meta Quest and "
+        f"<b>{kac(sv_o, 'ayni_ana_tur_payi')}</b> on Steam share the main genre of the chosen game on average; random picks give "
+        f"{kac(mq_o, 'rastgele_ayni_ana_tur_payi')} and {kac(sv_o, 'rastgele_ayni_ana_tur_payi')}. "
+        "<b>In practice:</b> It gives a player who has finished a game a short list to start from."
+    )
+    okuma = (
+        "The longer the bar in the box, the more similar the game; the tags both games share are written below it. "
+        f"The share of recommendations with the same main genre is called Precision@{ONERI_K}: {_sayi(mq_o['ayni_ana_tur_payi'] * 100, 0)}% on Quest, "
+        f"{_sayi(sv_o['ayni_ana_tur_payi'] * 100, 0)}% on Steam. We also checked against the publisher, which the model never sees: out of 1,000 recommendations, "
+        f"{_sayi(mq_o['ayni_yayinci_payi'] * 1000, 0)} (Quest) and {_sayi(sv_o['ayni_yayinci_payi'] * 1000, 0)} (Steam) come from the same "
+        f"publisher, against {_sayi(mq_o['rastgele_ayni_yayinci_payi'] * 1000, 1)} and "
+        f"{_sayi(sv_o['rastgele_ayni_yayinci_payi'] * 1000, 1)} for random picks."
+    )
+    dikkat = (
+        "Genre is one of the model's inputs, so matching it is expected. A simple method that uses genre alone "
+        f"matches the main genre at least as often ({kac(mq_o, 'temel_ayni_ana_tur_payi')} and "
+        f"{kac(sv_o, 'temel_ayni_ana_tur_payi')} out of {ONERI_K}) but finds the same publisher less often "
+        f"({_sayi(mq_o['temel_ayni_yayinci_payi'] * 1000, 0)} and "
+        f"{_sayi(sv_o['temel_ayni_yayinci_payi'] * 1000, 0)} out of 1,000). "
+        f"Of the {fmt_sayi(mq_r['n_aday'], 0)} Quest games, {fmt_sayi(mq_r['n_etiketli'], 0)} were matched to their Steam version; "
+        "the rest have no detailed tags, so their recommendations rest on genre and are rougher. "
+        f"We did not measure whether players like the recommendations, and {STEAM_NOTU}"
+    )
+
+    return mesaj, okuma, dikkat
+
+
+def oneri_text(r):
+    """Returns [(finding, how to read, caveat)] for the network chart."""
+    parcalar = []
+    for platform, pr in r["platformlar"].items():
+        ag = pr["ag"]
+        guclu = max(ag["kenarlar"], key=lambda e: e["benzerlik"])
+        bagli = {u for e in ag["kenarlar"] if e["benzerlik"] >= AG_ESIK for u in (e["kaynak"], e["hedef"])}
+        yalniz = [d["baslik"] for i, d in enumerate(ag["dugumler"]) if i not in bagli]
+        parca = f"The closest pair {_yer(platform)} is <b>{guclu['kaynak_ad']}</b> and <b>{guclu['hedef_ad']}</b>"
+        if yalniz:
+            parca += f"; {len(yalniz)} games have no close match (for example {yalniz[0]})"
+        parcalar.append(parca + ".")
+    mesaj = (
+        " ".join(parcalar)
+        + " <b>In practice:</b> Linked games are rivals with similar gameplay. Grey ones have no counterpart in this group."
+    )
+    okuma = (
+        "Each dot is a game. A line joins two games that are alike in player tags, genre and price. "
+        "Switch stores with the buttons above."
+    )
+    dikkat = (
+        f"Each game is compared only with its {AG_KOMSU_K} nearest neighbours among these {AG_N}; a grey game may have a match elsewhere "
+        f"in the store. The similarity cut-off ({_sayi(AG_ESIK, 2)}) is our own choice, and {STEAM_NOTU}"
+    )
+    return [(mesaj, okuma, dikkat)]
+
+
+def _arama_verisi(r):
+    """Packs each store's candidate games and their top ONERI_K recommendations for the search box."""
+    veri = {}
+    for platform in PLATFORMLAR:
+        pr = r["platformlar"][platform]
+        tur_sozluk = sorted(
+            {t for lst in pr["aday_turler_tr"] for t in lst} | set(pr["aday_ana_tur_tr"]),
+            key=lambda t: t.casefold(),
+        )
+        t_idx = {t: i for i, t in enumerate(tur_sozluk)}
+        oyunlar = []
+        for i, ad in enumerate(pr["aday_basliklar"]):
+            oyunlar.append([
+                ad,
+                pr["aday_populerlik"][i],
+                pr["aday_fiyat_metin"][i],
+                t_idx[pr["aday_ana_tur_tr"][i]],
+                [t_idx[t] for t in pr["aday_turler_tr"][i]],
+                [int(j) for j in pr["tum_oneriler"][i]],
+                [round(float(v), 3) for v in pr["tum_benzerlik"][i]],
+                int(bool(pr["aday_etiketler"][i])),
+                [_ortak_etiketler(pr["aday_etiketler"][i], pr["aday_etiketler"][j]) for j in pr["tum_oneriler"][i]],
+            ])
+        veri[platform] = dict(
+            renk=PLATFORM_RENK[platform],
+            turler=tur_sozluk,
+            oyunlar=oyunlar,
+            ilk=int(pr["ornek"]),
+        )
+    return veri
+
+
+def oneri_arama_html(r):
+    """Search box: type a title and see the top ONERI_K recommendations on Meta Quest or Steam.
+
+    It does not depend on Plotly and runs on its own in Colab, Jupyter and the exported HTML.
+    The recommendations are exactly those of oneri_compute (candidates: games with at least
+    ONERI_MIN_POP ratings or reviews).
+    """
+    from uuid import uuid4
+
+    kok_id = f"vr-oneri-arama-{uuid4().hex[:8]}"
+    veri_json = json.dumps(_arama_verisi(r), ensure_ascii=False, separators=(",", ":"))
+    veri_json = veri_json.replace("</", "<\\/")
+    havuz = " · ".join(
+        f"{p}: {fmt_sayi(r['platformlar'][p]['n_aday'], 0)} games" for p in PLATFORMLAR
+    )
+    q_renk, s_renk = PLATFORM_RENK[QUEST], PLATFORM_RENK[STEAM]
+    return f"""
+<div id="{kok_id}" class="vr-oneri-arama" style="margin:10px 0 16px;padding:14px 16px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;font:14px/1.45 Arial,Helvetica,sans-serif;color:#0f172a;">
+  <style>
+    #{kok_id} .vo-btn {{padding:6px 12px;border:1px solid #cbd5e1;border-radius:999px;background:#fff;color:#334155;font:600 13px/1.2 inherit;cursor:pointer;}}
+    #{kok_id} .vo-btn[aria-pressed="true"] {{color:#fff;border-color:transparent;}}
+    #{kok_id} .vo-oneri {{padding:6px 10px;cursor:pointer;display:flex;gap:8px;align-items:center;justify-content:space-between;}}
+    #{kok_id} .vo-oneri:hover, #{kok_id} .vo-oneri.vo-aktif {{background:#eff6ff;}}
+    #{kok_id} .vo-rozet {{font:600 11px/1 inherit;padding:3px 7px;border-radius:999px;color:#fff;white-space:nowrap;}}
+    #{kok_id} .vo-satir {{display:grid;grid-template-columns:26px minmax(140px,1.1fr) 2fr;gap:10px;align-items:center;padding:7px 0;border-top:1px solid #e2e8f0;}}
+    #{kok_id} .vo-satir:first-child {{border-top:none;}}
+    #{kok_id} .vo-ad {{font-weight:600;cursor:pointer;}}
+    #{kok_id} .vo-ad:hover {{text-decoration:underline;}}
+    #{kok_id} .vo-iz {{background:#e2e8f0;border-radius:4px;height:16px;position:relative;}}
+    #{kok_id} .vo-cubuk {{height:100%;border-radius:4px;}}
+    #{kok_id} .vo-deger {{position:absolute;right:6px;top:0;font:600 11.5px/16px inherit;color:#0f172a;}}
+    #{kok_id} .vo-not {{font-size:12px;color:#475569;margin-top:3px;}}
+  </style>
+  <div style="font-weight:700;font-size:15px;margin-bottom:2px;">Type a game you like and see similar ones</div>
+  <div style="font-size:12.5px;color:#475569;margin-bottom:10px;"><b>Model:</b> nearest neighbours (k-NN), cosine similarity (Steam player tags, genre, price, business model, title). Searchable games: those with at least {ONERI_MIN_POP} ratings or reviews ({escape(havuz)}).</div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+    <div role="group" aria-label="Store" style="display:flex;gap:6px;">
+      <button type="button" class="vo-btn" data-p="" aria-pressed="true">Both</button>
+      <button type="button" class="vo-btn" data-p="{QUEST}" aria-pressed="false">{QUEST}</button>
+      <button type="button" class="vo-btn" data-p="{STEAM}" aria-pressed="false">{STEAM}</button>
+    </div>
+    <div style="position:relative;flex:1 1 260px;min-width:200px;">
+      <input type="text" class="vo-girdi" autocomplete="off" spellcheck="false" aria-label="Game title"
+             placeholder="Type a title (e.g. Beat Saber, Waltz of the Wizard, Spiritfarer)..."
+             style="width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font:14px/1.3 inherit;background:#fff;color:#0f172a;outline:none;">
+      <div class="vo-liste" role="listbox" style="display:none;position:absolute;left:0;right:0;top:100%;margin-top:4px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 8px 20px rgba(15,23,42,0.12);z-index:999;max-height:280px;overflow-y:auto;"></div>
+    </div>
+  </div>
+  <div class="vo-durum" style="margin-top:8px;font-size:12.5px;color:#475569;min-height:17px;"></div>
+  <div class="vo-secilen" style="margin-top:6px;padding:9px 11px;background:#fff;border:1px solid #e2e8f0;border-radius:8px;"></div>
+  <div class="vo-sonuc" style="margin-top:8px;"></div>
+</div>
+<script>
+(function() {{
+  const kok = document.getElementById({json.dumps(kok_id)});
+  if (!kok) return;
+  const VERI = {veri_json};
+  const RENK = {{{json.dumps(QUEST)}: {json.dumps(q_renk)}, {json.dumps(STEAM)}: {json.dumps(s_renk)}}};
+  const girdi = kok.querySelector(".vo-girdi");
+  const liste = kok.querySelector(".vo-liste");
+  const durum = kok.querySelector(".vo-durum");
+  const secilenKutu = kok.querySelector(".vo-secilen");
+  const sonuc = kok.querySelector(".vo-sonuc");
+  const butonlar = Array.from(kok.querySelectorAll(".vo-btn"));
+  let filtre = "";
+  let adaylar = [];
+  let aktif = -1;
+
+  function kacis(m) {{
+    return String(m == null ? "" : m).replace(/[&<>"']/g, (c) => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}})[c]);
+  }}
+  function norm(m) {{
+    return String(m || "").toLowerCase().normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "")
+      .replace(/ı/g, "i").replace(/[^\\p{{L}}\\p{{N}}]+/gu, " ").trim();
+  }}
+  function sayi(v) {{ return Number(v).toLocaleString("en-US"); }}
+  function ondalik(v) {{ return Number(v).toLocaleString("en-US", {{minimumFractionDigits: 3, maximumFractionDigits: 3}}); }}
+
+  const DIZIN = [];
+  for (const p of Object.keys(VERI)) {{
+    VERI[p].oyunlar.forEach((o, i) => DIZIN.push({{p, i, ad: o[0], n: norm(o[0]), pop: o[1]}}));
+  }}
+
+  function butonlariBoya() {{
+    butonlar.forEach((b) => {{
+      const secili = b.dataset.p === filtre;
+      b.setAttribute("aria-pressed", secili ? "true" : "false");
+      b.style.background = secili ? (RENK[b.dataset.p] || "#0f172a") : "#fff";
+    }});
+  }}
+
+  function ara(sorgu) {{
+    const q = norm(sorgu);
+    if (!q) return [];
+    const parcalar = q.split(" ");
+    const out = [];
+    for (const k of DIZIN) {{
+      if (filtre && k.p !== filtre) continue;
+      if (!parcalar.every((w) => k.n.includes(w))) continue;
+      const oncelik = k.n === q ? 0 : k.n.startsWith(q) ? 1 : k.n.includes(q) ? 2 : 3;
+      out.push({{k, oncelik}});
+    }}
+    out.sort((a, b) => a.oncelik - b.oncelik || b.k.pop - a.k.pop || a.k.ad.localeCompare(b.k.ad, "en"));
+    return out.slice(0, 12).map((e) => e.k);
+  }}
+
+  function listeyiGoster() {{
+    if (!adaylar.length) {{ liste.style.display = "none"; return; }}
+    liste.innerHTML = adaylar.map((k, idx) =>
+      `<div class="vo-oneri${{idx === aktif ? " vo-aktif" : ""}}" role="option" data-idx="${{idx}}">` +
+      `<span>${{kacis(k.ad)}} <span style="color:#64748b;font-size:12px;">· ${{sayi(k.pop)}} ratings/reviews</span></span>` +
+      `<span class="vo-rozet" style="background:${{RENK[k.p]}}">${{kacis(k.p)}}</span></div>`
+    ).join("");
+    liste.style.display = "block";
+  }}
+
+  function goster(p, i) {{
+    const V = VERI[p];
+    const o = V.oyunlar[i];
+    const turler = o[4].map((t) => V.turler[t]);
+    const renk = V.renk;
+    secilenKutu.innerHTML =
+      `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">` +
+      `<span class="vo-rozet" style="background:${{renk}}">${{kacis(p)}}</span>` +
+      `<b style="font-size:15px;">${{kacis(o[0])}}</b></div>` +
+      `<div class="vo-not">${{kacis(o[2])}} · Main genre: ${{kacis(V.turler[o[3]])}} · ` +
+      `Genres: ${{kacis(turler.length ? turler.join(", ") : "Not listed")}} · ${{sayi(o[1])}} ratings/reviews</div>` +
+      (o[7] ? "" : `<div class="vo-not" style="color:#b45309;">This game has no detailed Steam tags. Its recommendations use only genre, price and title, so they may be rougher.</div>`);
+    const satirlar = o[5].map((j, s) => {{
+      const r = V.oyunlar[j];
+      const sim = o[6][s];
+      const ortak = r[4].filter((t) => o[4].includes(t)).map((t) => V.turler[t]);
+      const ortakMetin = o[8][s].length ? "Shared tags: " + o[8][s].join(", ")
+        : ortak.length ? "Shared genres: " + ortak.join(", ") : "No shared genre";
+      const genislik = Math.max(0, Math.min(1, sim)) * 100;
+      const opak = s === 0 ? 1 : 0.6;
+      return `<div class="vo-satir">` +
+        `<div style="font-weight:700;color:#64748b;text-align:right;">${{s + 1}}</div>` +
+        `<div><div class="vo-ad" data-p="${{kacis(p)}}" data-i="${{j}}" title="Show recommendations for this game">${{kacis(r[0])}}</div>` +
+        `<div class="vo-not">${{kacis(r[2])}} · ${{kacis(V.turler[r[3]])}} · ${{sayi(r[1])}} ratings/reviews</div></div>` +
+        `<div><div class="vo-iz"><div class="vo-cubuk" style="width:${{genislik}}%;background:${{renk}};opacity:${{opak}}"></div>` +
+        `<span class="vo-deger">${{ondalik(sim)}}</span></div>` +
+        `<div class="vo-not">${{kacis(ortakMetin)}}</div></div></div>`;
+    }}).join("");
+    sonuc.innerHTML =
+      `<div style="font-size:12.5px;color:#475569;margin-bottom:2px;">The ${{o[5].length}} games closest to ${{kacis(o[0])}} ${{p === "Meta Quest" ? "on Meta Quest" : "on Steam"}} ` +
+      `(similarity: 0 = different, 1 = identical; other editions of the same game are skipped). Click a game to see its own recommendations.</div>` + satirlar;
+  }}
+
+  function sec(k) {{
+    girdi.value = k.ad;
+    adaylar = []; aktif = -1; listeyiGoster();
+    durum.textContent = "";
+    goster(k.p, k.i);
+  }}
+
+  function guncelle() {{
+    adaylar = ara(girdi.value);
+    aktif = adaylar.length ? 0 : -1;
+    listeyiGoster();
+    if (!girdi.value.trim()) {{ durum.textContent = ""; return; }}
+    if (!adaylar.length) {{
+      const digerde = filtre ? DIZIN.some((k) => k.p !== filtre && norm(girdi.value) && k.n.includes(norm(girdi.value))) : false;
+      durum.innerHTML = digerde
+        ? `<span style="color:#b45309;">Not found in the ${{kacis(filtre)}} list, but the other store has it. Choose “Both”.</span>`
+        : `<span style="color:#b45309;">Not found. Only games with at least {ONERI_MIN_POP} ratings or reviews can be searched; try part of the title.</span>`;
+    }} else {{
+      durum.textContent = adaylar.length >= 12 ? "Showing the first 12 matches; type more letters." : `${{adaylar.length}} ${{adaylar.length === 1 ? "match" : "matches"}}`;
+    }}
+  }}
+
+  girdi.addEventListener("input", guncelle);
+  girdi.addEventListener("focus", () => {{ if (girdi.value.trim()) guncelle(); }});
+  girdi.addEventListener("keydown", (e) => {{
+    if (e.key === "ArrowDown" && adaylar.length) {{ aktif = (aktif + 1) % adaylar.length; listeyiGoster(); e.preventDefault(); }}
+    else if (e.key === "ArrowUp" && adaylar.length) {{ aktif = (aktif - 1 + adaylar.length) % adaylar.length; listeyiGoster(); e.preventDefault(); }}
+    else if (e.key === "Enter") {{ if (aktif >= 0 && adaylar[aktif]) sec(adaylar[aktif]); e.preventDefault(); }}
+    else if (e.key === "Escape") {{ adaylar = []; listeyiGoster(); }}
+  }});
+  liste.addEventListener("mousedown", (e) => {{
+    const el = e.target.closest(".vo-oneri");
+    if (el) {{ e.preventDefault(); sec(adaylar[Number(el.dataset.idx)]); }}
+  }});
+  girdi.addEventListener("blur", () => setTimeout(() => {{ liste.style.display = "none"; }}, 120));
+  sonuc.addEventListener("click", (e) => {{
+    const el = e.target.closest(".vo-ad");
+    if (!el) return;
+    const p = el.dataset.p, i = Number(el.dataset.i);
+    sec({{p, i, ad: VERI[p].oyunlar[i][0]}});
+  }});
+  butonlar.forEach((b) => b.addEventListener("click", () => {{
+    filtre = b.dataset.p;
+    butonlariBoya();
+    if (girdi.value.trim()) {{ guncelle(); girdi.focus(); }}
+  }}));
+
+  butonlariBoya();
+  const ilkP = {json.dumps(QUEST)};
+  goster(ilkP, VERI[ilkP].ilk);
+}})();
+</script>
+"""
