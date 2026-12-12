@@ -208,7 +208,7 @@ def clean_report(mq, sv):
         "Meta Quest’te bu etiketlerin karşılığı yok.",
         f"{steam}{ek} ilk yayıncı kullanıldı. Yayıncı portföyleri her platformun kendi verisinde ayrı "
         "sayıldı ve 1, 2–3, 4–9 veya 10 ve üzeri oyun olarak gruplandı. "
-        f"{steam}’de bu sayı 2.000 oyunluk örneklemdeki oyun sayısıdır, yayıncının tüm kataloğu değildir.",
+        f"{steam}’de bu sayı örneklemdeki oyun sayısıdır, yayıncının tüm kataloğu değildir.",
         f"Eksik değerler: fiyatı bilinmeyen oyunlar (Meta Quest’te {mq['fiyat'].isna().sum()}, {steam}{ek} "
         f"{sv['fiyat'].isna().sum()}) tahmin edilmedi, fiyat kullanan grafiklere ve ML-2’ye alınmadı. ML-1’de eksik "
         "fiyat ve iş modeli “Bilinmiyor” sayıldı; ayrıntılı etiketi olmayan oyunlarda tür benzerliği kullanıldı.",

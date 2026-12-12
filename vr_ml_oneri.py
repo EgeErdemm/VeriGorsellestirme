@@ -2,8 +2,9 @@
 
 İşlevler:
 - oneri_compute(mq, sv) -> hesaplanan öneriler, değerlendirme ölçüleri ve ağ verisi
-- oneri_figures(mq, sv, r) -> [degerlendirme_fig, ag_fig]
-- oneri_text(r) -> [(mesaj, okuma, dikkat), (mesaj, okuma, dikkat)]
+- oneri_figures(mq, sv, r) -> [ag_fig]
+- oneri_ozet(r) -> arama kutusunun (mesaj, okuma, dikkat) üçlüsü
+- oneri_text(r) -> [ağ grafiğinin (mesaj, okuma, dikkat) üçlüsü]
 - oneri_arama_html(r) -> yazarak oyun seçilen, iki mağazada da çalışan öneri arama kutusu (HTML)
 
 Meta Quest ve Steam verileri ayrı ayrı modellenir; satır düzeyinde birleştirilmez.
@@ -22,10 +23,9 @@ import unicodedata
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
 
 from vr_lib import FIYAT_KATMANLARI, IS_MODELLERI, load_etiketler
-from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, model_etiketi, tr_tur
+from vr_style import NOTR, PLATFORM_RENK, baslik, fmt_sayi, model_etiketi, tr_tur
 
 QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
@@ -787,62 +787,15 @@ def _ag_figure(r):
     return fig
 
 
-def _degerlendirme_figure(r):
-    """Grafik 1: Modelin önerileri rastgele seçimle iki basit sayımda karşılaştırılır."""
-    paneller = (
-        ("ayni_ana_tur_payi", f"{ONERI_K} önerinin kaçı aynı ana türde?", ONERI_K),
-        ("ayni_yayinci_payi", "1.000 önerinin kaçı aynı yayıncıdan?", 1000),
-    )
-    yontemler = (("bu_model", "Modelin önerisi", VURGU), ("rastgele", "Rastgele seçim", NOTR))
-    fig = make_subplots(
-        rows=1, cols=2, horizontal_spacing=0.1,
-        subplot_titles=[f"<b>{ad}</b>" for _, ad, _ in paneller],
-    )
-    for col, (anahtar, _, carpan) in enumerate(paneller, 1):
-        en_buyuk = 0.0
-        for kod, ad, renk in yontemler:
-            degerler = [r["platformlar"][p]["yontem_kiyas"][kod][anahtar] * carpan for p in PLATFORMLAR]
-            en_buyuk = max(en_buyuk, *degerler)
-            metinler = [_sayi(v, 1) if v < 10 else _sayi(v, 0) for v in degerler]
-            fig.add_trace(go.Bar(
-                x=list(PLATFORMLAR), y=degerler, name=ad, legendgroup=kod, showlegend=col == 1,
-                marker=dict(color=renk, line=dict(width=0)),
-                text=[f"<b>{m}</b>" for m in metinler], textposition="outside",
-                textfont=dict(size=15, color="#0F172A"), cliponaxis=False,
-                hovertemplate=f"%{{x}} · {ad}: %{{text}}<extra></extra>",
-            ), row=1, col=col)
-        fig.update_yaxes(
-            visible=False, range=[0, ONERI_K * 1.08 if col == 1 else en_buyuk * 1.2], row=1, col=col,
-        )
-    fig.update_xaxes(showgrid=False)
-    iyi = all(
-        r["platformlar"][p]["yontem_kiyas"]["bu_model"][a] > r["platformlar"][p]["yontem_kiyas"]["rastgele"][a]
-        for p in PLATFORMLAR for a, _, _ in paneller
-    )
-    baslik(
-        fig,
-        "Model, rastgele seçimden çok daha benzer oyunlar öneriyor" if iyi
-        else "Modelin önerileri rastgele seçimle karşılaştırılıyor",
-        f"Her oyun için ilk {ONERI_K} öneri · en az {ONERI_MIN_POP} puan/yorumlu oyunlar",
-    )
-    fig.update_layout(
-        barmode="group", bargap=0.35, bargroupgap=0.08, height=460,
-        margin=dict(l=30, r=30, t=118, b=76),
-        legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0.0, font=dict(size=13)),
-    )
-    return fig
-
-
 def oneri_figures(mq, sv, r):
-    """[degerlendirme_fig, ag_fig] figür listesini döndürür."""
+    """[ag_fig] figür listesini döndürür."""
     return [
-        model_etiketi(_degerlendirme_figure(r), f"en yakın komşular (k-NN, k = {ONERI_K}) · kosinüs benzerliği"),
         model_etiketi(_ag_figure(r), f"en yakın komşular (k-NN, k = {AG_KOMSU_K}) · kosinüs benzerliği"),
     ]
 
 
-def oneri_text(r):
-    """İki grafik için [(mesaj, okuma, dikkat), ...] listesini döndürür; ilk mesaj özet kartında da kullanılır."""
+def oneri_ozet(r):
+    """Arama kutusunun altındaki (mesaj, okuma, dikkat) üçlüsü; mesaj özet kartında da kullanılır."""
     mq_r, sv_r = (r["platformlar"][p] for p in PLATFORMLAR)
     mq_o, sv_o = mq_r["olculer"], sv_r["olculer"]
 
@@ -851,21 +804,23 @@ def oneri_text(r):
 
     ornek = mq_r["aday_basliklar"][mq_r["ornek"]]
     ornek_uc = ", ".join(mq_r["aday_basliklar"][j] for j in mq_r["tum_oneriler"][mq_r["ornek"]][:3])
-    mesaj1 = (
-        f"Modelin önerdiği her {ONERI_K} oyundan ortalama <b>{kac(mq_o, 'ayni_ana_tur_payi')}</b> tanesi Meta Quest’te, "
+    mesaj = (
+        f"Oynadığınız oyunu yazın, model size en benzer {ONERI_K} oyunu göstersin. Örneğin “{ornek}” sevene ilk üç öneri: "
+        f"{ornek_uc}. Her {ONERI_K} öneriden ortalama <b>{kac(mq_o, 'ayni_ana_tur_payi')}</b> tanesi Meta Quest’te, "
         f"<b>{kac(sv_o, 'ayni_ana_tur_payi')}</b> tanesi Steam’de seçilen oyunla aynı ana türde; rastgele seçimde bu sayı "
         f"{kac(mq_o, 'rastgele_ayni_ana_tur_payi')} ve {kac(sv_o, 'rastgele_ayni_ana_tur_payi')}. "
-        f"Örneğin “{ornek}” sevene ilk üç öneri: {ornek_uc}. "
-        "<b>Yani:</b> Sevdiğiniz bir oyuna benzer oyunları bulmak için iyi bir başlangıç listesi verir."
+        "<b>Yani:</b> “Bunu oynadım, şimdi neye baksam?” sorusuna iyi bir başlangıç listesi verir."
     )
-    okuma1 = (
-        "Renkli çubuk modelin önerilerini, gri çubuk rastgele seçilen oyunları gösterir; aradaki fark modelin katkısıdır. "
-        f"Soldaki ölçü öneri sistemlerinde Precision@{ONERI_K} diye geçer: doğru sayılan, aynı ana türden öneridir "
-        f"(Quest %{_sayi(mq_o['ayni_ana_tur_payi'] * 100, 0)}, Steam %{_sayi(sv_o['ayni_ana_tur_payi'] * 100, 0)}). "
-        "Yayıncı adı modele verilmedi; bu yüzden sağdaki karşılaştırma, modelin görmediği bir bilgiyle yapılan bir kontroldür."
+    okuma = (
+        "Kutudaki çubuk ne kadar uzunsa oyun o kadar benzer; altında iki oyunun ortak etiketleri yazar. "
+        f"Aynı ana türden öneri payına Precision@{ONERI_K} denir: Quest %{_sayi(mq_o['ayni_ana_tur_payi'] * 100, 0)}, "
+        f"Steam %{_sayi(sv_o['ayni_ana_tur_payi'] * 100, 0)}. Modelin görmediği yayıncı bilgisiyle de kontrol ettik: 1.000 önerinin "
+        f"{_sayi(mq_o['ayni_yayinci_payi'] * 1000, 0)} (Quest) ve {_sayi(sv_o['ayni_yayinci_payi'] * 1000, 0)} (Steam) tanesi aynı "
+        f"yayıncıdan; rastgele seçimde {_sayi(mq_o['rastgele_ayni_yayinci_payi'] * 1000, 1)} ve "
+        f"{_sayi(sv_o['rastgele_ayni_yayinci_payi'] * 1000, 1)}."
     )
-    dikkat1 = (
-        "Tür bilgisi modelin içinde olduğu için soldaki fark beklenen bir sonuçtur. Yalnız türe bakan basit bir yöntem "
+    dikkat = (
+        "Tür bilgisi modelin içinde olduğu için aynı türü tutturması beklenen bir sonuçtur. Yalnız türe bakan basit bir yöntem "
         f"aynı ana türü daha sık tutturur ({ONERI_K} öneride {kac(mq_o, 'temel_ayni_ana_tur_payi')} ve "
         f"{kac(sv_o, 'temel_ayni_ana_tur_payi')}), aynı yayıncıyı ise daha seyrek bulur "
         f"(1.000 öneride {_sayi(mq_o['temel_ayni_yayinci_payi'] * 1000, 0)} ve "
@@ -875,8 +830,13 @@ def oneri_text(r):
         f"Oyuncuların önerileri beğenip beğenmediği ölçülmedi; {STEAM_NOTU}"
     )
 
+    return mesaj, okuma, dikkat
+
+
+def oneri_text(r):
+    """Ağ grafiği için [(mesaj, okuma, dikkat)] listesini döndürür."""
     parcalar = []
-    for platform, pr in ((QUEST, mq_r), (STEAM, sv_r)):
+    for platform, pr in r["platformlar"].items():
         ag = pr["ag"]
         guclu = max(ag["kenarlar"], key=lambda e: e["benzerlik"])
         bagli = {u for e in ag["kenarlar"] if e["benzerlik"] >= AG_ESIK for u in (e["kaynak"], e["hedef"])}
@@ -885,19 +845,19 @@ def oneri_text(r):
         if yalniz:
             parca += f"; {len(yalniz)} oyunun yakın benzeri yok (örneğin {yalniz[0]})"
         parcalar.append(parca + ".")
-    mesaj2 = (
+    mesaj = (
         " ".join(parcalar)
         + " <b>Yani:</b> Bağlı oyunlar benzer oynanış sunan rakipler, gri oyunlar ise bu grupta kendine özgü kalanlardır."
     )
-    okuma2 = (
+    okuma = (
         "Her nokta bir oyun. Aralarında çizgi olan oyunlar oyuncu etiketleri, tür ve fiyat bakımından birbirine benzer. "
         "Mağazayı üstteki düğmelerle değiştirin."
     )
-    dikkat2 = (
+    dikkat = (
         f"Her oyun yalnız bu {AG_N} oyun içindeki en yakın {AG_KOMSU_K} oyunla karşılaştırılır; gri bir oyunun mağazanın "
         f"geri kalanında benzeri olabilir. Benzerlik sınırını ({_sayi(AG_ESIK, 2)}) biz belirledik; {STEAM_NOTU}"
     )
-    return [(mesaj1, okuma1, dikkat1), (mesaj2, okuma2, dikkat2)]
+    return [(mesaj, okuma, dikkat)]
 
 
 def _arama_verisi(r):

@@ -578,7 +578,7 @@ def _pazar_bolunme_figuru(r):
                         ],
                     },
                     {
-                        "title.text": f"<b>{escape(ana_baslik[mod])}</b><br>"
+                        "title.text": f"<b>{escape(ana_baslik[mod])}</b><br>".replace("$", "&#36;") +
                                       f"<span style='font-size:13px;color:#475569'>{alt_baslik}</span>",
                         "yaxis.range": [0, _y_ust(mod)],
                         "yaxis2.range": [0, _y_ust(mod)],
@@ -650,19 +650,21 @@ def _tur_fiyat_toplam_figuru(r):
     }
     alt_baslik = "En çok toplam ilgi çeken 8 tür · çok türlü oyunların ilgisi türleri arasında eşit bölüştürüldü"
     baslik(fig, ana_baslik["toplam"], alt_baslik)
+    fig.update_annotations(yshift=26)  # mağaza adı fiyat etiketlerinin üstünde dursun
     fig.update_xaxes(showgrid=False, side="top")
     fig.update_yaxes(autorange="reversed", showgrid=False, automargin=True)
     fig.update_layout(
         height=560, margin=dict(l=115, r=30, t=185, b=25),
+        title=dict(y=0.98, yanchor="top"),
         updatemenus=[dict(
-            type="buttons", direction="right", showactive=True, x=0.0, xanchor="left", y=1.12, yanchor="bottom",
+            type="buttons", direction="right", showactive=True, x=0.0, xanchor="left", y=1.18, yanchor="bottom",
             bgcolor="#F8FAFC", bordercolor="#CBD5E1", font=dict(size=13, color="#0F172A"),
             buttons=[dict(
                 label=etiket, method="update",
                 args=[
                     {"visible": [m == mod for m, _ in modlar for _ in PLATFORMLAR]},
                     {
-                        "title.text": f"<b>{escape(ana_baslik[mod])}</b><br>"
+                        "title.text": f"<b>{escape(ana_baslik[mod])}</b><br>".replace("$", "&#36;") +
                                       f"<span style='font-size:13px;color:#475569'>{alt_baslik}</span>",
                     },
                 ],
@@ -884,56 +886,60 @@ def _magaza_kazanc_metni(r):
 
 
 def _kiyas_figuru(r):
-    """Grafik 7: Dört yöntemin aynı sınamadaki başarısı (R²)."""
+    """Grafik 7: Tahminleri yapan model neden seçildi? Dört yöntemin aynı sınamadaki başarısı (R²)."""
+    etiketler = (
+        "Herkese aynı<br>ortalamayı söyle", "Ridge<br>(düz çizgi)",
+        "Random Forest<br>(ağaçların ortalaması)", "<b>Gradyan artırma<br>(bizim modelimiz)</b>",
+    )
     fig = go.Figure()
     for p in PLATFORMLAR:
         k = r[p]["kiyas"]
         fig.add_bar(
-            name=p, x=list(k), y=[100 * v["r2"] for v in k.values()], marker_color=PLATFORM_RENK[p],
-            error_y=dict(type="data", array=[100 * v["sapma"] for v in k.values()], color="#475569", thickness=1.5),
+            name=p, x=etiketler, y=[max(100 * v["r2"], 0) for v in k.values()],
+            marker=dict(color=PLATFORM_RENK[p], opacity=[1 if ad == _SECILEN else 0.4 for ad in k]),
             customdata=[[fmt_sayi(100 * v["r2"], 1), fmt_sayi(100 * v["sapma"], 1), fmt_sayi(v["mae"], 2)] for v in k.values()],
-            text=["" if abs(v["r2"]) < 0.02 else f"<b>{_yuzde(v['r2'])}</b>" for v in k.values()],
-            textposition="inside", insidetextanchor="middle", textfont=dict(size=15),
-            hovertemplate=f"<b>%{{x}}</b> · {p}<br>Açıklanan fark (R²): %%{{customdata[0]}} ± %{{customdata[1]}}<br>"
+            text=[f"<b>{_yuzde(max(v['r2'], 0))}</b>" for v in k.values()],
+            textposition="outside", textfont=dict(size=16, color="#0F172A"), cliponaxis=False,
+            hovertemplate=f"<b>%{{x}}</b> · {p}<br>Tahmin başarısı (R²): %%{{customdata[0]}} ± %{{customdata[1]}}<br>"
                           "Ortalama mutlak hata (log ölçek): %{customdata[2]}<extra></extra>",
         )
+    en_iyi = all(max(r[p]["kiyas"], key=lambda ad: r[p]["kiyas"][ad]["r2"]) == _SECILEN for p in PLATFORMLAR)
     baslik(
-        fig, (
-            "Gradyan artırma iki mağazada da en iyi tahmini veriyor"
-            if all(max(r[p]["kiyas"], key=lambda ad: r[p]["kiyas"][ad]["r2"]) == _SECILEN for p in PLATFORMLAR)
-            else "Dört tahmin yöntemi aynı sınamada karşılaştırılıyor"
-        ) + f" (Quest {_yuzde(r[QUEST]['r2'])}, Steam {_yuzde(r[STEAM]['r2'])})",
-        "Hiç görülmemiş yayıncıların oyunlarında log(1 + aylık ilgi) için R² · çizgi: 15 sınamadaki standart sapma",
+        fig,
+        "Neden bu modeli kullandık? Dört yöntem içinde en iyi tahmin eden o" if en_iyi
+        else "Dört tahmin yöntemi aynı sınamada ne kadar başarılı?",
+        "Tahmin başarısı (R²) · %0: herkese aynı ortalamayı söylemek kadar · %100: her oyunun ilgisini tam bilmek",
     )
-    fig.update_xaxes(title="Tahmin yöntemi")
-    fig.update_yaxes(title="Açıklanan fark, log ölçekte R² (%)", zeroline=True)
-    fig.update_layout(barmode="group", bargap=0.35, height=510, margin_b=110, legend=dict(orientation="h", y=-0.22))
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(visible=False)
+    fig.update_layout(
+        barmode="group", bargap=0.35, height=470, margin_b=110,
+        legend=dict(orientation="h", yanchor="top", y=-0.2, x=0),
+    )
     return fig
 
 
 def _kiyas_metni(r):
     """Yöntem karşılaştırması grafiğinin (ana mesaj, nasıl okunur, dikkat) üçlüsü."""
-    cumleler = []
-    for p, ad in ((QUEST, "Meta Quest’te"), (STEAM, "Steam’de")):
-        _, dogrusal, orman, agac = r[p]["kiyas"].values()
-        cumleler.append(
-            f"{ad} doğrusal model farkın {_yuzde(dogrusal['r2'])}, Random Forest {_yuzde(orman['r2'])}, gradyan artırma "
-            f"<b>{_yuzde(agac['r2'])}</b> kadarını açıklıyor (ortalama mutlak hata sırasıyla {fmt_sayi(dogrusal['mae'], 2)}, "
-            f"{fmt_sayi(orman['mae'], 2)} ve {fmt_sayi(agac['mae'], 2)})."
-        )
+    _, q_ridge, q_orman, q_agac = r[QUEST]["kiyas"].values()
+    _, s_ridge, s_orman, s_agac = r[STEAM]["kiyas"].values()
     mesaj = (
-        " ".join(cumleler) + " Herkese aynı ortalamayı veren basit tahmin ise farkı açıklamıyor. "
-        "<b>Yani:</b> Etkenlerle ilgi arasındaki ilişki düz bir çizgi değil; bu yüzden yukarıdaki tahminlerde gradyan artırmayı kullandık. Random Forest’a farkı ise küçük."
+        "Yukarıdaki tahmin aracını ve fiyat grafiğini çalıştıracak modeli seçmek için dört yöntemi aynı sınava soktuk: "
+        "hiç görmedikleri yayıncıların oyunlarında aylık ilgiyi tahmin ettiler. Seçtiğimiz model, oyunlar arasındaki "
+        f"ilgi farkının Meta Quest’te <b>{_yuzde(q_agac['r2'])}</b>, Steam’de <b>{_yuzde(s_agac['r2'])}</b> kadarını açıkladı. "
+        f"Ridge {_yuzde(q_ridge['r2'])} ve {_yuzde(s_ridge['r2'])}, Random Forest {_yuzde(q_orman['r2'])} ve "
+        f"{_yuzde(s_orman['r2'])} düzeyinde kaldı. "
+        "<b>Yani:</b> Fiyat, yayıncı büyüklüğü, yıl ve tür ilgi hakkında ipucu veriyor, ama ilginin büyük kısmı bu dört "
+        "bilgide olmayan şeylere bağlı. Tahminleri kesin sayı değil, kabaca beklenti olarak kullanın."
     )
     okuma = (
-        "Dört yöntem aynı dört etkenle ve aynı sınama oyunlarıyla karşılaştırılır. Çubuk yükseldikçe tahmin iyileşir; "
-        "%100 kusursuz tahmin, %0 ise ortalamayı söylemekten farksız demektir."
+        "Çubuk ne kadar uzunsa yöntem o kadar iyi tahmin ediyor. Koyu çubuklar kullandığımız model, "
+        "soluk çubuklar denediğimiz diğer yöntemler."
     )
     dikkat = (
-        "Sınama yayıncıya göre bölündü: bir yayıncının oyunları aynı anda hem eğitimde hem sınamada yer almaz. "
-        "Tahmin edilen şey bir sınıf değil sayı olduğu için precision, recall ve ROC yerine R² ve ortalama mutlak hata kullanıldı. "
-        "R² ve hata, aylık ilginin log(1 + değer) ölçeğindedir; birkaç dev oyunun tam puan sayısını bu model tutturamaz. En iyi model bile farkın yarısından azını açıklıyor; "
-        "tahminler kesin sayı değil, kabaca beklenti olarak okunmalı."
+        "Random Forest ile farkımız küçük. Tahmin edilen şey bir sınıf değil sayı olduğu için precision, recall ve ROC yerine R² ve "
+        f"ortalama mutlak hata kullanıldı (modelimizde hata Quest’te {fmt_sayi(q_agac['mae'], 2)}, Steam’de {fmt_sayi(s_agac['mae'], 2)}; "
+        "ilginin log(1 + değer) ölçeğinde). Birkaç dev oyunun tam ilgisini bu model tutturamaz."
     )
     return mesaj, okuma, dikkat
 

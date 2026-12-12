@@ -185,7 +185,8 @@ def baslik(fig, sonuc_cumlesi, alt_baslik):
         f"<b>{escape(sonuc_cumlesi)}</b><br>"
         f"<span style='font-size:13px;color:{_MUTED}'>{escape(alt_baslik)}</span>"
     )
-    return fig.update_layout(title_text=metin)
+    # Colab iki $ arasını formül sanıp başlığı bozuyor
+    return fig.update_layout(title_text=metin.replace("$", "&#36;"))
 
 
 def model_etiketi(fig, metin):
@@ -242,7 +243,7 @@ def show_glossary():
     return _goster(f"""
 <section style="font-family:{_FONT};color:{_TEXT};background:#F8FAFC;
 padding:14px;border:1px solid {_GRID};border-radius:8px;overflow-x:auto">
-<h3 style="margin:0 0 8px">Sözlük</h3>
+<h3 style="margin:0 0 8px;color:#0F172A">Sözlük</h3>
 <table>
 <thead><tr><th>Kavram</th><th>Ne demek?</th>
 <th>Meta Quest · VR mağazası</th><th>Steam · Genel PC oyun mağazası</th></tr></thead>
@@ -274,11 +275,12 @@ def show_source_cards(mq, sv):
         ),
         (
             "Steam", sv,
-            f"Genel PC oyun mağazasından VR desteği bildirmeyen {steam_orneklem} oyun. "
+            f"Genel PC oyun mağazasından VR desteği bildirmeyen {steam_orneklem} oyun toplandı; çıkış tarihi bilinmeyen "
+            f"{fmt_sayi(sv.attrs.get('tarihsiz_satir', 0), 0)} oyun çıkarıldı, analizde {fmt_sayi(len(sv), 0)} oyun kaldı. "
             "Steam Store aramasının varsayılan sıralamasında öne çıkan dilimden rastgele "
             "sayfalar seçildi. Oyun bilgileri Store Browse’dan, ABD fiyatları ağırlıklı "
             "olarak appdetails üzerinden alındı. "
-            '<a href="https://github.com/EgeErdemm/VeriGorsellestirme/blob/main/data/steam_genel/README_steam_genel.md">Örneklem tasarımı</a>.',
+            '<a style="color:#1D4ED8" href="https://github.com/EgeErdemm/VeriGorsellestirme/blob/main/data/steam_genel/README_steam_genel.md">Örneklem tasarımı</a>.',
         ),
     )
     kartlar = []
@@ -289,7 +291,7 @@ def show_source_cards(mq, sv):
         kartlar.append(
             f'<section style="flex:1 1 230px;padding:12px;background:#F8FAFC;'
             f'border:1px solid {_GRID};border-top:4px solid {renk};border-radius:8px">'
-            f'<h3 style="margin:0 0 4px">{platform}</h3>'
+            f'<h3 style="margin:0 0 4px;color:{_TEXT}">{platform}</h3>'
             f'<p><strong>Analizde {fmt_sayi(len(veri), 0)} oyun · {aralik}</strong></p>'
             f'<p style="margin-bottom:0">{kaynak}</p></section>'
         )
