@@ -189,6 +189,26 @@ def baslik(fig, sonuc_cumlesi, alt_baslik):
     return fig.update_layout(title_text=metin.replace("$", "&#36;"))
 
 
+def basari_grafigi(seriler, etiketler, sonuc_cumlesi, alt_baslik, vurgulu):
+    """Yöntemlerin yüzde başarısını iki mağaza için çizer; vurgulu sıradaki yöntem koyu görünür."""
+    fig = go.Figure()
+    for platform, degerler in seriler.items():
+        fig.add_bar(
+            name=platform, x=etiketler, y=[100 * v for v in degerler],
+            marker=dict(color=PLATFORM_RENK[platform], opacity=[1 if i == vurgulu else 0.4 for i in range(len(degerler))]),
+            text=[f"<b>%{fmt_sayi(100 * v, 0)}</b>" for v in degerler],
+            textposition="outside", textfont=dict(size=16, color=_TEXT), cliponaxis=False,
+            hovertemplate=f"<b>%{{x}}</b> · {platform}: %{{text}}<extra></extra>",
+        )
+    baslik(fig, sonuc_cumlesi, alt_baslik)
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(visible=False, range=[0, 100])
+    return fig.update_layout(
+        barmode="group", bargap=0.4, height=430, margin_b=100,
+        legend=dict(orientation="h", yanchor="top", y=-0.2, x=0),
+    )
+
+
 def model_etiketi(fig, metin):
     """Grafiğin en altına hangi modelle üretildiğini yazar; çizim alanının boyu değişmez."""
     pay = 34

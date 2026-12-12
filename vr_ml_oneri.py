@@ -3,6 +3,7 @@
 İşlevler:
 - oneri_compute(mq, sv) -> hesaplanan öneriler, değerlendirme ölçüleri ve ağ verisi
 - oneri_figures(mq, sv, r) -> [ag_fig]
+- oneri_basari(r) -> model bölümündeki başarı grafiği ve metni
 - oneri_ozet(r) -> arama kutusunun (mesaj, okuma, dikkat) üçlüsü
 - oneri_text(r) -> [ağ grafiğinin (mesaj, okuma, dikkat) üçlüsü]
 - oneri_arama_html(r) -> yazarak oyun seçilen, iki mağazada da çalışan öneri arama kutusu (HTML)
@@ -25,7 +26,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 from vr_lib import FIYAT_KATMANLARI, IS_MODELLERI, load_etiketler
-from vr_style import NOTR, PLATFORM_RENK, baslik, fmt_sayi, model_etiketi, tr_tur
+from vr_style import NOTR, PLATFORM_RENK, basari_grafigi, baslik, fmt_sayi, model_etiketi, tr_tur
 
 QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
@@ -792,6 +793,32 @@ def oneri_figures(mq, sv, r):
     return [
         model_etiketi(_ag_figure(r), f"en yakın komşular (k-NN, k = {AG_KOMSU_K}) · kosinüs benzerliği"),
     ]
+
+
+def oneri_basari(r):
+    """Model bölümü için ML-1'in (figür, (mesaj, okuma, dikkat)) ikilisi."""
+    kiyas = {p: r["platformlar"][p]["yontem_kiyas"] for p in PLATFORMLAR}
+    pay = {p: [k[y]["ayni_ana_tur_payi"] for y in ("rastgele", "bu_model")] for p, k in kiyas.items()}
+    (q_rast, q), (s_rast, s) = pay.values()
+    fig = basari_grafigi(
+        pay, ("Rastgele öneri", "<b>k-NN<br>(kullandığımız)</b>"),
+        f"ML-1: Quest’te 100 önerinin {_sayi(100 * q, 0)} tanesi, Steam’de {_sayi(100 * s, 0)} tanesi aynı ana türden",
+        f"Precision@{ONERI_K}: önerilen ilk {ONERI_K} oyunun, seçilen oyunla aynı ana türde olma oranı", vurgulu=1,
+    )
+    mesaj = (
+        f"Bir oyun seçtiğinizde modelin önerdiği oyunların Meta Quest’te <b>%{_sayi(100 * q, 0)}</b>, Steam’de "
+        f"<b>%{_sayi(100 * s, 0)}</b> kadarı aynı ana türden. Rastgele önerseydik bu oran %{_sayi(100 * q_rast, 0)} ve "
+        f"%{_sayi(100 * s_rast, 0)} olurdu. "
+        "<b>Yani:</b> Model, oynadığınız oyuna gerçekten benzeyen oyunlar buluyor."
+    )
+    okuma = "Çubuk ne kadar uzunsa öneriler seçilen oyunun türüne o kadar uyuyor. Koyu çubuk kullandığımız model."
+    q_tur, s_tur = (k["yalniz_tur"]["ayni_ana_tur_payi"] for k in kiyas.values())
+    dikkat = (
+        f"Yalnız türe bakan bir yöntem bu ölçüde %{_sayi(100 * q_tur, 0)} ve %{_sayi(100 * s_tur, 0)} alır. Onu seçmedik, çünkü "
+        "aynı türdeki çok farklı oyunları ayıramıyor; bizim model büyü, golf veya ritim gibi oynanış etiketlerine de bakıyor. "
+        "Oyuncuların önerileri beğenip beğenmediği ölçülmedi."
+    )
+    return model_etiketi(fig, "en yakın komşular (k-NN) · kosinüs benzerliği"), (mesaj, okuma, dikkat)
 
 
 def oneri_ozet(r):

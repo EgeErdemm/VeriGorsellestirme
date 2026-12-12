@@ -5,8 +5,9 @@ Etkenler: liste fiyatı, yayıncı büyüklüğü, çıkış yılı ve oyunun b�
 İşlevler:
 - fiyat_ilgi_compute(mq, sv) -> çapraz doğrulama, etki eğrileri, tahmin ızgarası,
   pazar bölünmesi (toplam vs oyun başına ilgi), tür×fiyat toplam ilgisi, yapım ölçeği ve mağaza kazancı
-- fiyat_ilgi_figures(mq, sv, r) -> [etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig, kiyas_fig]
-- fiyat_ilgi_text(r) -> yedi grafik için (mesaj, okuma, dikkat) üçlüleri
+- fiyat_ilgi_figures(mq, sv, r) -> [etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig]
+- fiyat_ilgi_basari(r) -> model karşılaştırması (figür, metin)
+- fiyat_ilgi_text(r) -> altı grafik için (mesaj, okuma, dikkat) üçlüleri
 - fiyat_ilgi_hesaplayici_html(r) -> dört seçimle beklenen ilgiyi gösteren tahmin aracı (HTML)
 
 Meta Quest ve Steam ayrı ayrı modellenir. Satış adedi bulunmadığından hedef, satışın dolaylı
@@ -23,15 +24,15 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import Ridge
+from sklearn.metrics import make_scorer
 from sklearn.model_selection import GroupKFold, cross_val_predict, cross_validate
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
-from vr_style import NOTR, PLATFORM_RENK, VURGU, baslik, fmt_sayi, model_etiketi, tr_tur
+from vr_style import NOTR, PLATFORM_RENK, VURGU, basari_grafigi, baslik, fmt_sayi, model_etiketi, tr_tur
 
 QUEST, STEAM = "Meta Quest", "Steam"
 PLATFORMLAR = (QUEST, STEAM)
@@ -231,6 +232,14 @@ def _pazar_ve_nedenler(veri, platform):
     return pazar, tur_fiyat, olcek
 
 
+def _ikili_dogruluk(y, tahmin):
+    """Rastgele iki oyundan ilgisi yüksek olanı bilme oranı (tahmin eşitse yarım sayılır)."""
+    gercek = np.sign(np.subtract.outer(y, y))
+    model = np.sign(np.subtract.outer(tahmin, tahmin))
+    farkli = gercek != 0
+    return float(((gercek * model)[farkli].mean() + 1) / 2)
+
+
 def _platform_hesapla(veri, platform):
     bloklar, bilgi, turler, yayinci, y = _hazirla(veri, platform)
     X = np.hstack(list(bloklar.values()))  # sütunlar: fiyat, yayıncı, yıl, türler...
@@ -239,20 +248,21 @@ def _platform_hesapla(veri, platform):
         for b in GroupKFold(n_splits=5, shuffle=True, random_state=_TOHUM + t).split(X, y, yayinci)
     ]
 
-    # Dört yöntem aynı bölmelerde sınanır; "mae" log1p ölçeğindedir
+    # Üç model aynı bölmelerde sınanır; "mae" log1p ölçeğindedir
     kiyas = {}
     for ad, model in (
-        ("Ortalama tahmini", DummyRegressor()),
         ("Doğrusal model (Ridge)", make_pipeline(StandardScaler(), Ridge())),
         ("Rastgele orman (Random Forest)", RandomForestRegressor(
             n_estimators=100, min_samples_leaf=5, random_state=_TOHUM, n_jobs=-1,
         )),
         (_SECILEN, _agac()),
     ):
-        s = cross_validate(model, X, y, cv=bolmeler, scoring=("r2", "neg_mean_absolute_error"))
+        s = cross_validate(model, X, y, cv=bolmeler, scoring={
+            "r2": "r2", "neg_mean_absolute_error": "neg_mean_absolute_error", "ikili": make_scorer(_ikili_dogruluk),
+        })
         kiyas[ad] = dict(
             r2=float(s["test_r2"].mean()), sapma=float(s["test_r2"].std()),
-            mae=float(-s["test_neg_mean_absolute_error"].mean()),
+            mae=float(-s["test_neg_mean_absolute_error"].mean()), ikili=float(s["test_ikili"].mean()),
         )
     r2 = kiyas[_SECILEN]["r2"]
     sinama = np.sort(np.column_stack([
@@ -885,70 +895,42 @@ def _magaza_kazanc_metni(r):
     return " ".join(cumleler) + gercekci + " <b>Yani:</b> " + yani, okuma, dikkat
 
 
-def _kiyas_figuru(r):
-    """Grafik 7: Tahminleri yapan model neden seçildi? Dört yöntemin aynı sınamadaki başarısı (R²)."""
-    etiketler = (
-        "Herkese aynı<br>ortalamayı söyle", "Ridge<br>(düz çizgi)",
-        "Random Forest<br>(ağaçların ortalaması)", "<b>Gradyan artırma<br>(bizim modelimiz)</b>",
+def fiyat_ilgi_basari(r):
+    """Model bölümü için ML-2'nin (figür, (mesaj, okuma, dikkat)) ikilisi."""
+    kiyas = {p: r[p]["kiyas"] for p in PLATFORMLAR}
+    (q_ridge, q_orman, q), (s_ridge, s_orman, s) = (k.values() for k in kiyas.values())
+    en_iyi = all(max(k, key=lambda ad: k[ad]["ikili"]) == _SECILEN for k in kiyas.values())
+    fig = basari_grafigi(
+        {p: [v["ikili"] for v in k.values()] for p, k in kiyas.items()},
+        ("Ridge", "Random Forest", "<b>Gradyan artırma<br>(kullandığımız)</b>"),
+        "ML-2: Hangi oyunun daha çok ilgi göreceğini en iyi gradyan artırma biliyor" if en_iyi
+        else "ML-2: Modeller hangi oyunun daha çok ilgi göreceğini ne kadar biliyor?",
+        "Rastgele iki oyundan daha çok ilgi göreni doğru bilme oranı · modelin hiç görmediği yayıncıların oyunlarında",
+        vurgulu=2,
     )
-    fig = go.Figure()
-    for p in PLATFORMLAR:
-        k = r[p]["kiyas"]
-        fig.add_bar(
-            name=p, x=etiketler, y=[max(100 * v["r2"], 0) for v in k.values()],
-            marker=dict(color=PLATFORM_RENK[p], opacity=[1 if ad == _SECILEN else 0.4 for ad in k]),
-            customdata=[[fmt_sayi(100 * v["r2"], 1), fmt_sayi(100 * v["sapma"], 1), fmt_sayi(v["mae"], 2)] for v in k.values()],
-            text=[f"<b>{_yuzde(max(v['r2'], 0))}</b>" for v in k.values()],
-            textposition="outside", textfont=dict(size=16, color="#0F172A"), cliponaxis=False,
-            hovertemplate=f"<b>%{{x}}</b> · {p}<br>Tahmin başarısı (R²): %%{{customdata[0]}} ± %{{customdata[1]}}<br>"
-                          "Ortalama mutlak hata (log ölçek): %{customdata[2]}<extra></extra>",
-        )
-    en_iyi = all(max(r[p]["kiyas"], key=lambda ad: r[p]["kiyas"][ad]["r2"]) == _SECILEN for p in PLATFORMLAR)
-    baslik(
-        fig,
-        "Neden bu modeli kullandık? Dört yöntem içinde en iyi tahmin eden o" if en_iyi
-        else "Dört tahmin yöntemi aynı sınamada ne kadar başarılı?",
-        "Tahmin başarısı (R²) · %0: herkese aynı ortalamayı söylemek kadar · %100: her oyunun ilgisini tam bilmek",
-    )
-    fig.update_xaxes(showgrid=False)
-    fig.update_yaxes(visible=False)
-    fig.update_layout(
-        barmode="group", bargap=0.35, height=470, margin_b=110,
-        legend=dict(orientation="h", yanchor="top", y=-0.2, x=0),
-    )
-    return fig
-
-
-def _kiyas_metni(r):
-    """Yöntem karşılaştırması grafiğinin (ana mesaj, nasıl okunur, dikkat) üçlüsü."""
-    _, q_ridge, q_orman, q_agac = r[QUEST]["kiyas"].values()
-    _, s_ridge, s_orman, s_agac = r[STEAM]["kiyas"].values()
     mesaj = (
-        "Yukarıdaki tahmin aracını ve fiyat grafiğini çalıştıracak modeli seçmek için dört yöntemi aynı sınava soktuk: "
-        "hiç görmedikleri yayıncıların oyunlarında aylık ilgiyi tahmin ettiler. Seçtiğimiz model, oyunlar arasındaki "
-        f"ilgi farkının Meta Quest’te <b>{_yuzde(q_agac['r2'])}</b>, Steam’de <b>{_yuzde(s_agac['r2'])}</b> kadarını açıkladı. "
-        f"Ridge {_yuzde(q_ridge['r2'])} ve {_yuzde(s_ridge['r2'])}, Random Forest {_yuzde(q_orman['r2'])} ve "
-        f"{_yuzde(s_orman['r2'])} düzeyinde kaldı. "
-        "<b>Yani:</b> Fiyat, yayıncı büyüklüğü, yıl ve tür ilgi hakkında ipucu veriyor, ama ilginin büyük kısmı bu dört "
-        "bilgide olmayan şeylere bağlı. Tahminleri kesin sayı değil, kabaca beklenti olarak kullanın."
+        "Modele iki oyunun fiyatını, yayıncı büyüklüğünü, çıkış yılını ve türünü verip “hangisi daha çok ilgi görür?” diye sorunca "
+        f"Meta Quest’te <b>{_yuzde(q['ikili'])}</b>, Steam’de <b>{_yuzde(s['ikili'])}</b> oranında doğru biliyor. "
+        f"Ridge {_yuzde(q_ridge['ikili'])} ve {_yuzde(s_ridge['ikili'])}, Random Forest {_yuzde(q_orman['ikili'])} ve "
+        f"{_yuzde(s_orman['ikili'])} bildi. "
+        "<b>Yani:</b> Model, bir geliştiricinin iki oyun fikrinden hangisinin daha çok ilgi çekebileceğini görmesine yardım eder."
     )
     okuma = (
-        "Çubuk ne kadar uzunsa yöntem o kadar iyi tahmin ediyor. Koyu çubuklar kullandığımız model, "
-        "soluk çubuklar denediğimiz diğer yöntemler."
+        "Çubuk ne kadar uzunsa model o kadar sık doğru biliyor. Koyu çubuk kullandığımız model. Yazı tura ile seçmek %50 tuttururdu."
     )
     dikkat = (
-        "Random Forest ile farkımız küçük. Tahmin edilen şey bir sınıf değil sayı olduğu için precision, recall ve ROC yerine R² ve "
-        f"ortalama mutlak hata kullanıldı (modelimizde hata Quest’te {fmt_sayi(q_agac['mae'], 2)}, Steam’de {fmt_sayi(s_agac['mae'], 2)}; "
-        "ilginin log(1 + değer) ölçeğinde). Birkaç dev oyunun tam ilgisini bu model tutturamaz."
+        f"Random Forest ile fark küçük. Teknik ölçüler: modelimizde R² Quest’te {fmt_sayi(q['r2'], 2)}, Steam’de {fmt_sayi(s['r2'], 2)}; "
+        f"ortalama mutlak hata {fmt_sayi(q['mae'], 2)} ve {fmt_sayi(s['mae'], 2)} (log ölçek). Model sıralamayı bilmekte iyi, tam sayıyı "
+        "bilmekte daha zayıf: ilgi, oyunun kalitesi ve tanıtımı gibi bu dört bilgide olmayan şeylere de bağlı."
     )
-    return mesaj, okuma, dikkat
+    return model_etiketi(fig, "Ridge, Random Forest ve gradyan artırma (regresyon)"), (mesaj, okuma, dikkat)
 
 
 _MODELSIZ = "yok · gerçek verinin özeti"
 
 
 def fiyat_ilgi_figures(mq, sv, r):
-    """[etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig, kiyas_fig] figür listesini döndürür."""
+    """[etki_fig, ucuz_pahali_fig, bolunme_fig, tur_fiyat_fig, olcek_fig, kazanc_fig] figür listesini döndürür."""
     return [
         model_etiketi(_etki_figuru(r), "Gradyan artırma (HistGradientBoostingRegressor) · ortanca tahmini"),
         model_etiketi(_ucuz_pahali_figuru(r), _MODELSIZ),
@@ -956,7 +938,6 @@ def fiyat_ilgi_figures(mq, sv, r):
         model_etiketi(_tur_fiyat_toplam_figuru(r), _MODELSIZ),
         model_etiketi(_olcek_figuru(r), _MODELSIZ),
         model_etiketi(_magaza_kazanc_figuru(r), "yok · varsayıma dayalı senaryo"),
-        model_etiketi(_kiyas_figuru(r), "Ridge, Random Forest ve gradyan artırma · temel: ortalama tahmini"),
     ]
 
 
@@ -1118,7 +1099,6 @@ def fiyat_ilgi_text(r):
         (mesaj_4, okuma_4, dikkat_4),
         (mesaj_5, okuma_5, dikkat_5),
         _magaza_kazanc_metni(r),
-        _kiyas_metni(r),
     ]
 
 
